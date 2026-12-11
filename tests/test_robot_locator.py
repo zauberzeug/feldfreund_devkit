@@ -1,8 +1,13 @@
 import numpy as np
 import pytest
 import rosys
-from rosys.geometry import Velocity
+from rosys.driving import PoseProvider
+from rosys.geometry import Pose, Velocity
+from rosys.hardware import GnssSimulation, ImuSimulation, WheelsSimulation
+from rosys.hardware.gnss import GpsQuality
 from rosys.testing import forward
+
+RTK_STD_DEV = 0.008
 
 
 async def test_covariance_stays_positive_semidefinite(devkit_system):
@@ -57,7 +62,7 @@ async def test_covariance_stays_finite_while_driving(devkit_system):
 async def test_dead_reckoning_integrates_odometry(devkit_system):
     """Without GNSS the prediction step alone must move the pose along the driven odometry."""
     s = devkit_system
-    s.robot_locator._ignore_gnss = True
+    s.robot_locator.ignore_gnss = True
     await s.driver.wheels.drive(0.2, 0.0)
     await forward(5.0)
     await s.driver.wheels.drive(0.0, 0.0)
@@ -67,10 +72,54 @@ async def test_dead_reckoning_integrates_odometry(devkit_system):
     assert s.robot_locator.pose.x > 0.5  # actually moved
 
 
+async def test_heading_follows_the_imu_when_slipping_tracks_overstate_a_turn(devkit_system):
+    """Turning on the spot without GNSS while the tracks slip, the heading follows the IMU rather than the
+    wheels, also between IMU measurements, which arrive less often than the wheel speeds."""
+    s = devkit_system
+    s.robot_locator.ignore_gnss = True
+    s.feldfreund.wheels.slip_factor_left = 0.3
+    s.feldfreund.wheels.slip_factor_right = 0.3
+    await s.driver.wheels.drive(0.0, 0.5)
+    await forward(5.0)
+    await s.driver.wheels.drive(0.0, 0.0)
+    await forward(0.5)
+    assert s.robot_locator.pose.yaw == pytest.approx(s.feldfreund.wheels.pose.yaw, abs=np.deg2rad(2))
+
+
+async def test_heading_follows_the_imu_through_stops_between_turns(devkit_system):
+    """Turning in short bursts with stops in between, as at every weed, the heading keeps up with the IMU
+    after each stop instead of starting from a turn rate spread over the whole standstill."""
+    s = devkit_system
+    s.robot_locator.ignore_gnss = True
+    for _ in range(5):
+        await s.driver.wheels.drive(0.0, 0.5)
+        await forward(1.0)
+        await s.driver.wheels.drive(0.0, 0.0)
+        await forward(1.0)
+    assert s.robot_locator.pose.yaw == pytest.approx(s.feldfreund.wheels.pose.yaw, abs=np.deg2rad(3))
+
+
+async def test_heading_follows_the_tracks_when_the_imu_freezes(devkit_system, imu: ImuSimulation):
+    """Turning on the spot without GNSS while the IMU keeps reporting the same orientation, as a failed IMU does,
+    the tracks take over the heading instead of the locator standing still at the frozen yaw.
+    Once the IMU reports again, the locator keeps turning with it without counting the frozen turn a second time."""
+    s = devkit_system
+    s.robot_locator.ignore_gnss = True
+    working_imu_pose = imu.pose_provider
+    imu.pose_provider = WheelsSimulation()
+    await s.driver.wheels.drive(0.0, 0.5)
+    await forward(2.0)
+    assert s.robot_locator.pose.yaw == pytest.approx(s.feldfreund.wheels.pose.yaw, abs=np.deg2rad(8))
+
+    imu.pose_provider = working_imu_pose
+    await forward(1.0)
+    assert s.robot_locator.pose.yaw == pytest.approx(s.feldfreund.wheels.pose.yaw, abs=np.deg2rad(12))
+
+
 async def test_standstill_freezes_state(devkit_system):
     """At standstill the prediction step is skipped, so pose and covariance must not drift."""
     s = devkit_system
-    s.robot_locator._ignore_gnss = True
+    s.robot_locator.ignore_gnss = True
     await s.driver.wheels.drive(0.2, 0.0)
     await forward(1.0)
     await s.driver.wheels.drive(0.0, 0.0)
@@ -95,7 +144,7 @@ async def test_uncertainty_is_reported_as_a_standard_deviation(devkit_system):
 async def test_uncertainty_grows_during_dead_reckoning(devkit_system):
     """Driving without GNSS corrections must increase the pose uncertainty."""
     s = devkit_system
-    s.robot_locator._ignore_gnss = True
+    s.robot_locator.ignore_gnss = True
     await s.driver.wheels.drive(0.2, 0.0)
     await forward(0.5)
     uncertainty_before = sum(s.robot_locator.uncertainty)
@@ -104,13 +153,64 @@ async def test_uncertainty_grows_during_dead_reckoning(devkit_system):
     assert uncertainty_after > uncertainty_before
 
 
-async def test_gnss_corrects_injected_error(devkit_system):
-    """A GNSS update must pull an injected pose error back towards the measurement.
+async def test_dead_reckoning_is_as_unsure_sideways_whichever_way_the_row_points(devkit_system):
+    """Without GNSS the pose grows the same cross-track uncertainty along a map axis as on a diagonal,
+    so a later fix can correct a sideways drift on any row instead of being blamed on something else."""
+    s = devkit_system
+    cross_track_variances = []
+    for yaw in (0.0, np.pi / 4):
+        s.feldfreund.gnss.is_connected = True
+        rosys.background_tasks.create(s.robot_locator.reset(), name='reset_locator')
+        await forward(1.0)
+        s.feldfreund.wheels.pose = Pose(x=0.0, y=0.0, yaw=yaw)
+        await forward(1.0)
+        s.feldfreund.gnss.is_connected = False
+        await s.driver.wheels.drive(0.2, 0.0)
+        await forward(5.0)
+        await s.driver.wheels.stop()
+        pose, covariance = s.robot_locator.state_at(rosys.time())
+        sideways = np.array([-np.sin(pose.yaw), np.cos(pose.yaw)])
+        cross_track_variances.append(sideways @ covariance[:2, :2] @ sideways)
+    along_axis, diagonal = cross_track_variances
+    assert along_axis > 0
+    assert along_axis == pytest.approx(diagonal, rel=0.1)
 
-    The robot has to be moving: at standstill the prediction step is skipped, the
-    covariance keeps shrinking and the filter becomes overconfident, so it would no
-    longer correct. Driving keeps the process noise (and thus the Kalman gain) alive.
-    """
+
+async def test_dead_reckoning_grows_uncertainty_with_distance_not_time(devkit_system):
+    """One metre without GNSS leaves the same along-track uncertainty whether it is crept or driven briskly,
+    so a slow robot does not pause after a few centimetres nor a fast one run far before it does."""
+    s = devkit_system
+    along_track_variances = []
+    for speed in (0.05, 0.2):
+        pose, covariance = await _dead_reckon(s, linear=speed, angular=0.0, duration=1.0 / speed)
+        heading = np.array([np.cos(pose.yaw), np.sin(pose.yaw)])
+        along_track_variances.append(heading @ covariance[:2, :2] @ heading)
+    slow, fast = along_track_variances
+    assert slow == pytest.approx(fast, rel=0.1)
+
+
+async def test_turning_on_the_spot_grows_position_uncertainty(devkit_system):
+    """Without GNSS a turn on the spot, where the tracks scrub most, makes the position less certain."""
+    s = devkit_system
+    _, covariance = await _dead_reckon(s, linear=0.0, angular=0.5, duration=3.0)
+    assert covariance[0, 0] + covariance[1, 1] > 2.5e-4
+
+
+async def _dead_reckon(s, *, linear: float, angular: float, duration: float) -> tuple[Pose, np.ndarray]:
+    s.feldfreund.gnss.is_connected = True
+    rosys.background_tasks.create(s.robot_locator.reset(), name='reset_locator')
+    await forward(1.0)
+    _, covariance_at_reset = s.robot_locator.state_at(rosys.time())
+    s.feldfreund.gnss.is_connected = False
+    await s.driver.wheels.drive(linear, angular)
+    await forward(duration)
+    await s.driver.wheels.stop()
+    pose, covariance = s.robot_locator.state_at(rosys.time())
+    return pose, covariance - covariance_at_reset
+
+
+async def test_gnss_corrects_injected_error(devkit_system):
+    """A GNSS update must pull an injected pose error back towards the measurement."""
     s = devkit_system
     await forward(2.0)  # let the filter settle at the origin
     s.robot_locator._x[1, 0] = 1.0  # inject a 1 m error in y
@@ -120,6 +220,77 @@ async def test_gnss_corrects_injected_error(devkit_system):
     await forward(5.0)
     await s.driver.wheels.drive(0.0, 0.0)
     assert s.robot_locator.pose.y == pytest.approx(0.0, abs=0.05)
+
+
+async def test_a_standing_robot_is_no_surer_than_a_single_fix(devkit_system, gnss):
+    """Standing for a minute under RTK, the robot must not claim to know its position better than the
+    receiver's own standard deviation, however many fixes it has fused."""
+    s = devkit_system
+    await _settle_under_rtk(s, gnss)
+    await forward(60.0)
+    x, y, _ = s.robot_locator.uncertainty
+    assert min(x, y) >= RTK_STD_DEV - 1e-9
+
+
+async def test_driving_in_dgps_reports_the_receivers_uncertainty(devkit_system, gnss):
+    """Driving with DGPS fixes, the reported uncertainty must stay at the receiver's decimetres,
+    so whoever checks it sees that the pose is not good enough for field work."""
+    s = devkit_system
+    _fall_back_to_dgps(s, gnss, offset=0.5, std_dev=0.3)
+    await s.driver.wheels.drive(0.05, 0.0)
+    for _ in range(60):
+        await forward(1.0)
+        x, y, _ = s.robot_locator.uncertainty
+        assert min(x, y) >= 0.3 - 1e-9
+
+
+async def test_offset_dgps_fixes_do_not_pull_the_pose_away(devkit_system, gnss):
+    """Driving for a minute on DGPS fixes that sit half a metre to the side, the pose must keep following
+    the wheels instead of the fixes."""
+    s = devkit_system
+    await _settle_under_rtk(s, gnss)
+    _fall_back_to_dgps(s, gnss, offset=0.5, std_dev=0.3)
+    await s.driver.wheels.drive(0.05, 0.0)
+    await forward(60.0)
+    assert s.robot_locator.pose.distance(s.feldfreund.wheels.pose) < 0.02
+
+
+async def test_dgps_still_corrects_the_heading(devkit_system, gnss):
+    """Without RTK the GNSS heading is still fused, so an injected heading error must shrink while driving."""
+    s = devkit_system
+    await _settle_under_rtk(s, gnss)
+    _fall_back_to_dgps(s, gnss, offset=0.5, std_dev=0.3)
+    s.robot_locator._x[2, 0] += np.deg2rad(5.0)
+    s.robot_locator._update_frame()
+    await s.driver.wheels.drive(0.05, 0.0)
+    await forward(10.0)
+    assert abs(rosys.helpers.angle(s.feldfreund.wheels.pose.yaw, s.robot_locator.pose.yaw)) < np.deg2rad(0.5)
+
+
+async def _settle_under_rtk(s, gnss: GnssSimulation) -> None:
+    """Give the receiver an RTK fix's noise and drive a little, so the filter starts from a realistic uncertainty."""
+    gnss._lat_std_dev = gnss._lon_std_dev = RTK_STD_DEV
+    await s.driver.wheels.drive(0.05, 0.0)
+    await forward(2.0)
+    await s.driver.wheels.stop()
+
+
+def _fall_back_to_dgps(s, gnss: GnssSimulation, *, offset: float, std_dev: float) -> None:
+    """Let the receiver report DGPS fixes that sit ``offset`` metres to the robot's left."""
+    gnss.pose_provider = _OffsetPoseProvider(s.feldfreund.wheels, offset)
+    gnss._lat_std_dev = gnss._lon_std_dev = std_dev
+    gnss._gps_quality = GpsQuality.DGPS
+
+
+class _OffsetPoseProvider:
+    def __init__(self, truth: PoseProvider, offset: float) -> None:
+        self._truth = truth
+        self._offset = offset
+        self.POSE_UPDATED = truth.POSE_UPDATED
+
+    @property
+    def pose(self) -> Pose:
+        return self._truth.pose.transform_pose(Pose(x=0.0, y=self._offset, yaw=0.0))
 
 
 async def test_non_finite_heading_disables_update(devkit_system):
@@ -156,7 +327,7 @@ async def test_reset_snaps_pose_to_gnss(devkit_system):
 async def test_pose_at_returns_state_at_pose(devkit_system):
     """``pose_at`` is the pose-only convenience wrapper around ``state_at``."""
     s = devkit_system
-    s.robot_locator._ignore_gnss = True
+    s.robot_locator.ignore_gnss = True
     await s.driver.wheels.drive(0.2, 0.0)
     await forward(1.5)
     requested = rosys.time() - 0.5
@@ -171,7 +342,7 @@ async def test_pose_at_returns_state_at_pose(devkit_system):
 async def test_state_at_interpolates_past_pose(devkit_system):
     """``state_at`` must return the pose estimated at an earlier time, not the live pose."""
     s = devkit_system
-    s.robot_locator._ignore_gnss = True
+    s.robot_locator.ignore_gnss = True
     await s.driver.wheels.drive(0.2, 0.0)
     await forward(1.5)
     now = rosys.time()
@@ -185,7 +356,7 @@ async def test_state_at_interpolates_past_pose(devkit_system):
 async def test_state_at_clamps_to_current_for_future(devkit_system):
     """A timestamp at or beyond the newest estimate returns the newest estimate."""
     s = devkit_system
-    s.robot_locator._ignore_gnss = True
+    s.robot_locator.ignore_gnss = True
     await s.driver.wheels.drive(0.2, 0.0)
     await forward(1.0)
     future, _ = s.robot_locator.state_at(rosys.time() + 10.0)
@@ -196,7 +367,7 @@ async def test_state_at_clamps_to_current_for_future(devkit_system):
 async def test_pose_history_is_time_windowed(devkit_system):
     """The buffer keeps only roughly ``POSE_HISTORY_DURATION`` seconds of estimates."""
     s = devkit_system
-    s.robot_locator._ignore_gnss = True
+    s.robot_locator.ignore_gnss = True
     await s.driver.wheels.drive(0.2, 0.0)
     await forward(5.0)
     history = s.robot_locator._pose_history
@@ -208,7 +379,7 @@ async def test_pose_history_is_time_windowed(devkit_system):
 async def test_state_at_interpolates_yaw_across_turn(devkit_system):
     """Yaw must be interpolated with wrap-around handling while turning."""
     s = devkit_system
-    s.robot_locator._ignore_gnss = True
+    s.robot_locator.ignore_gnss = True
     await s.driver.wheels.drive(0.0, 0.3)  # turn in place
     await forward(1.5)
     now = rosys.time()
@@ -220,7 +391,7 @@ async def test_state_at_interpolates_yaw_across_turn(devkit_system):
 async def test_reset_clears_pose_history(devkit_system):
     """Resetting discards the buffered estimates so interpolation never crosses the jump."""
     s = devkit_system
-    s.robot_locator._ignore_gnss = True
+    s.robot_locator.ignore_gnss = True
     await s.driver.wheels.drive(0.2, 0.0)
     await forward(1.0)
     assert len(s.robot_locator._pose_history) > 1
@@ -231,7 +402,7 @@ async def test_reset_clears_pose_history(devkit_system):
 async def test_state_at_with_empty_history_returns_live_pose(devkit_system):
     """With no buffered estimates ``_state_at`` falls back to the live state, stamped with the requested time."""
     s = devkit_system
-    s.robot_locator._ignore_gnss = True
+    s.robot_locator.ignore_gnss = True
     await s.driver.wheels.drive(0.2, 0.0)
     await forward(1.0)
     s.robot_locator._pose_history.clear()
@@ -247,7 +418,7 @@ async def test_state_at_with_empty_history_returns_live_pose(devkit_system):
 async def test_state_at_does_not_alias_live_state(devkit_system):
     """The returned pose and covariance must be fresh objects; mutating them must not corrupt the filter."""
     s = devkit_system
-    s.robot_locator._ignore_gnss = True
+    s.robot_locator.ignore_gnss = True
     await s.driver.wheels.drive(0.2, 0.0)
     await forward(1.0)
     live_x_before = s.robot_locator.pose.x
@@ -263,7 +434,7 @@ async def test_state_at_does_not_alias_live_state(devkit_system):
 async def test_state_at_matches_exact_history_timestamp(devkit_system):
     """Querying the exact timestamp of a buffered estimate returns that estimate unchanged."""
     s = devkit_system
-    s.robot_locator._ignore_gnss = True
+    s.robot_locator.ignore_gnss = True
     await s.driver.wheels.drive(0.2, 0.0)
     await forward(1.5)
     middle_time, middle_state, middle_covariance = \
@@ -279,7 +450,7 @@ async def test_state_at_matches_exact_history_timestamp(devkit_system):
 async def test_state_at_returns_growing_covariance(devkit_system):
     """Covariance is returned alongside the pose and accumulates over time without GNSS corrections."""
     s = devkit_system
-    s.robot_locator._ignore_gnss = True
+    s.robot_locator.ignore_gnss = True
     await s.driver.wheels.drive(0.2, 0.0)
     await forward(1.5)
     now = rosys.time()
@@ -315,9 +486,9 @@ async def test_gnss_latency_compensation_removes_along_track_lag(devkit_system):
 
 
 async def test_velocity_measured_reports_forward_speed(devkit_system):
-    """Driving straight, the emitted filtered velocity must match the driven speed."""
+    """Driving straight, the emitted velocity must match the driven speed."""
     s = devkit_system
-    s.robot_locator._ignore_gnss = True
+    s.robot_locator.ignore_gnss = True
     measured: list[Velocity] = []
     s.robot_locator.VELOCITY_MEASURED.subscribe(measured.extend)
     await s.driver.wheels.drive(0.2, 0.0)
@@ -326,10 +497,25 @@ async def test_velocity_measured_reports_forward_speed(devkit_system):
     assert measured[-1].angular == pytest.approx(0.0, abs=0.02)
 
 
+async def test_velocity_holds_the_driven_speed_through_gnss_noise(devkit_system, gnss):
+    """At weeding speed the robot covers less ground between GNSS fixes than the fixes are noisy, so a
+    velocity read off the corrected pose is mostly noise. The emitted velocity must still report the
+    driven speed, because a tool that times a motion from it commits on a single sample."""
+    s = devkit_system
+    gnss._lat_std_dev = gnss._lon_std_dev = 0.008
+    await s.driver.wheels.drive(0.01, 0.0)
+    await forward(5.0)
+    measured: list[Velocity] = []
+    s.robot_locator.VELOCITY_MEASURED.subscribe(measured.extend)
+    await forward(20.0)
+    assert measured
+    assert all(v.linear == pytest.approx(0.01, abs=0.001) for v in measured)
+
+
 async def test_velocity_measured_reports_reverse_speed(devkit_system):
     """Driving in reverse, the projected linear velocity must come out negative."""
     s = devkit_system
-    s.robot_locator._ignore_gnss = True
+    s.robot_locator.ignore_gnss = True
     measured: list[Velocity] = []
     s.robot_locator.VELOCITY_MEASURED.subscribe(measured.extend)
     await s.driver.wheels.drive(-0.2, 0.0)
@@ -341,7 +527,7 @@ async def test_velocity_measured_reports_reverse_speed(devkit_system):
 async def test_velocity_measured_reports_turn_rate(devkit_system):
     """Turning in place, the emitted velocity must report the (signed) angular rate and ~zero linear speed."""
     s = devkit_system
-    s.robot_locator._ignore_gnss = True
+    s.robot_locator.ignore_gnss = True
     measured: list[Velocity] = []
     s.robot_locator.VELOCITY_MEASURED.subscribe(measured.extend)
     await s.driver.wheels.drive(0.0, 0.3)
@@ -353,7 +539,7 @@ async def test_velocity_measured_reports_turn_rate(devkit_system):
 async def test_velocity_measured_reports_negative_turn_rate(devkit_system):
     """A clockwise turn must yield a negative angular velocity (yaw-wrap sign correctness)."""
     s = devkit_system
-    s.robot_locator._ignore_gnss = True
+    s.robot_locator.ignore_gnss = True
     measured: list[Velocity] = []
     s.robot_locator.VELOCITY_MEASURED.subscribe(measured.extend)
     await s.driver.wheels.drive(0.0, -0.3)
@@ -365,7 +551,7 @@ async def test_velocity_measured_reports_negative_turn_rate(devkit_system):
 async def test_velocity_measured_is_zero_at_standstill(devkit_system):
     """At standstill the provider must keep emitting, reporting zero velocity."""
     s = devkit_system
-    s.robot_locator._ignore_gnss = True
+    s.robot_locator.ignore_gnss = True
     await s.driver.wheels.drive(0.2, 0.0)
     await forward(1.0)
     await s.driver.wheels.drive(0.0, 0.0)
@@ -378,33 +564,18 @@ async def test_velocity_measured_is_zero_at_standstill(devkit_system):
 
 
 async def test_velocity_measured_recovers_after_standstill(devkit_system):
-    """Resuming after a standstill must not difference across the gap, and recover to the driven speed."""
+    """A stop-and-go tool stops over its target and drives on, so the speed must be right from the first sample."""
     s = devkit_system
-    s.robot_locator._ignore_gnss = True
+    s.robot_locator.ignore_gnss = True
     await s.driver.wheels.drive(0.2, 0.0)
     await forward(1.0)
     await s.driver.wheels.drive(0.0, 0.0)
-    await forward(1.0)  # standstill gap longer than the smoothing window
+    await forward(1.0)
     measured: list[Velocity] = []
     s.robot_locator.VELOCITY_MEASURED.subscribe(measured.extend)
     await s.driver.wheels.drive(0.2, 0.0)
+    driving_since = rosys.time()
     await forward(1.0)
-    assert max(v.linear for v in measured) < 0.3  # no overshoot from differencing across the gap
-    # The gap guard keeps the window from straddling the standstill, which would otherwise under-report
-    # the resumed speed for ~VELOCITY_SMOOTHING_DURATION; once the window has refilled the speed is steady.
-    assert all(v.linear == pytest.approx(0.2, abs=0.03) for v in measured[-5:])
-
-
-def test_combine_odom_imu_slip_reduces_speed(devkit_system):
-    """When odometry and IMU disagree on the angular velocity (wheel slip), the
-    fused linear velocity must be reduced and the angular velocity blended."""
-    locator = devkit_system.robot_locator
-    weight = locator._odometry_angular_weight
-    # agreement: speed unchanged, angular velocity unchanged
-    v, omega = locator._combine_odom_imu(0.5, 0.2, 0.2)
-    assert v == pytest.approx(0.5)
-    assert omega == pytest.approx(0.2)
-    # disagreement: linear speed reduced, angular velocity blended towards the IMU
-    v, omega = locator._combine_odom_imu(0.5, 0.2, 1.2)
-    assert v < 0.5
-    assert omega == pytest.approx(weight * 0.2 + (1 - weight) * 1.2)
+    moving = [v.linear for v in measured if v.time > driving_since]
+    assert moving
+    assert all(v == pytest.approx(0.2, abs=0.03) for v in moving)

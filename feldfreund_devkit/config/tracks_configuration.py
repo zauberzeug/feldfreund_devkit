@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass
 
 from rosys.driving import DriveParameters
@@ -7,16 +8,26 @@ from rosys.driving import DriveParameters
 class TracksConfiguration:
     """Base configuration for Feldfreund tracks.
 
+    ``max_wheel_speed`` [m/s] caps the faster track: beyond it linear and angular speed are scaled
+    down together, so the robot keeps its curve and only gets slower. When set, the tracks also
+    send it to Lizard, whose wheels module then needs the ``max_wheel_speed`` property.
+
     Defaults:
         name: 'wheels'
         is_left_reversed: False
         is_right_reversed: False
         width: 0.502
+        max_wheel_speed: None (no limit)
     """
     name: str = 'wheels'
     is_left_reversed: bool = False
     is_right_reversed: bool = False
     width: float = 0.502
+    max_wheel_speed: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.max_wheel_speed is not None and not (math.isfinite(self.max_wheel_speed) and self.max_wheel_speed > 0):
+            raise ValueError(f'max_wheel_speed must be a positive finite speed or None, not {self.max_wheel_speed}')
 
 
 @dataclass(kw_only=True)

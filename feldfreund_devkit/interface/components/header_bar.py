@@ -1,3 +1,5 @@
+from collections.abc import Callable, Sequence
+
 from nicegui import ui
 from rosys.hardware import Bms, EStop
 
@@ -13,13 +15,16 @@ class HeaderBar:
                  estop: EStop | None = None,
                  bms: Bms | None = None,
                  bms_url: str | None = None,
-                 teltonika_router: TeltonikaRouter | None = None):
+                 teltonika_router: TeltonikaRouter | None = None,
+                 indicators: Sequence[Callable[[], ui.element]] = ()):
         self._pages = pages or {}
         self.robot_id = robot_id.upper() if robot_id else None
         self.estop = estop
         self.bms = bms
         self.bms_url = bms_url
         self.teltonika_router = teltonika_router
+        self.indicators = indicators
+        """Builders of further status widgets, shown between the router and the battery."""
 
     def content(self) -> None:
         ui.colors(primary='#6E93D6', secondary='#53B689', accent='#111B1E', positive='#53B689')
@@ -38,6 +43,8 @@ class HeaderBar:
                         ui.link(title, url).classes('text-white text-lg !no-underline')
                 if self.teltonika_router:
                     teltonika_status_widget(self.teltonika_router)
+                for indicator in self.indicators:
+                    indicator()
                 if self.bms:
                     self.battery_status(self.bms, page=self.bms_url)
 

@@ -61,6 +61,34 @@ async def test_multiple_mains(robot_locator):
     assert provider.slot_config('main') is provider.main_slot_configs[0]
 
 
+async def test_main_cameras_are_ordered_from_left_to_right(robot_locator):
+    """Mains configured right to left fill main[0] with the leftmost camera; an uncalibrated one comes last."""
+    config = CameraConfiguration(
+        main=[
+            UsbCameraConfig(camera_id='right', calibration=_calibration_at(y=-0.3)),
+            UsbCameraConfig(camera_id='uncalibrated', image_size=ImageSize(width=1280, height=720)),
+            UsbCameraConfig(camera_id='center', calibration=_calibration_at(y=0.0)),
+            UsbCameraConfig(camera_id='left', calibration=_calibration_at(y=0.3)),
+        ],
+        front=None,
+        back=None,
+    )
+    provider = CameraProvider(config, frame_provider=robot_locator)
+    assert [camera.id for camera in provider.mains] == ['left', 'center', 'right', 'uncalibrated']
+    assert provider.main is provider.cameras['left']
+    assert provider.slot_names['left'] == 'main[0]'
+
+
+def _calibration_at(*, y: float) -> Calibration:
+    """A default calibration of a camera mounted beside the robot's center.
+
+    :param y: how far left of the center the camera sits (m)
+    :return: default intrinsics at that offset, without rotation
+    """
+    return Calibration(intrinsics=Intrinsics.create_default(width=1280, height=720, focal_length=800),
+                       extrinsics=Pose3d(y=y))
+
+
 async def test_empty_main_list(robot_locator):
     config = CameraConfiguration(main=[], front=None, back=None)
     provider = CameraProvider(config, frame_provider=robot_locator)
@@ -92,6 +120,23 @@ async def test_duplicate_camera_ids_among_mains_raise(robot_locator):
     )
     with pytest.raises(ValueError, match='Duplicate camera id'):
         CameraProvider(config, frame_provider=robot_locator)
+
+
+async def test_engineering_cameras_are_provided_apart_from_the_mains(robot_locator):
+    calibration = Calibration(intrinsics=Intrinsics.create_default(width=1280, height=720, focal_length=800))
+    config = CameraConfiguration(
+        main=UsbCameraConfig(camera_id='usb-0', image_size=ImageSize(width=1280, height=720)),
+        front=None,
+        back=None,
+        engineering=[UsbCameraConfig(camera_id='usb-1', calibration=calibration),
+                     UsbCameraConfig(camera_id='usb-2', image_size=ImageSize(width=1280, height=720))],
+    )
+    provider = CameraProvider(config, frame_provider=robot_locator)
+    assert [camera.id for camera in provider.mains] == ['usb-0']
+    assert [camera.id for camera in provider.engineering] == ['usb-1', 'usb-2']
+    assert set(provider.cameras) == {'usb-0', 'usb-1', 'usb-2'}
+    assert provider.engineering[0].calibration is not None
+    assert provider.engineering[0].calibration.extrinsics.frame_id == robot_locator.frame.id
 
 
 async def test_simulation_creates_simulated_cameras(robot_locator):
@@ -288,6 +333,40 @@ def test_crop_must_fit_the_stream(crop):
     also when only an image size is configured."""
     with pytest.raises(ValueError, match='crop'):
         UsbCameraConfig(camera_id='usb-0', image_size=ImageSize(width=1280, height=720), crop=crop)
+
+
+@pytest.mark.parametrize('tile_overlap', [-1, 1281])
+def test_tile_overlap_must_fit_the_image(tile_overlap):
+    """Two tiles can share no fewer than none and no more than all columns of the image."""
+    with pytest.raises(ValueError, match='tile_overlap'):
+        UsbCameraConfig(camera_id='usb-0', image_size=ImageSize(width=1280, height=720), tile_overlap=tile_overlap)
+
+
+@pytest.mark.parametrize('dead_zone', [-1, 360])
+def test_dead_zone_must_leave_part_of_the_image(dead_zone):
+    """A dead zone cannot be negative or cover the whole image."""
+    with pytest.raises(ValueError, match='dead_zone'):
+        UsbCameraConfig(camera_id='usb-0', image_size=ImageSize(width=1280, height=720), dead_zone=dead_zone)
+
+
+def test_only_neighbouring_main_cameras_can_be_cut_into_tiles():
+    """A lone main camera has no neighbour for its tiles to face, and only main cameras locate plants."""
+    tiled = UsbCameraConfig(camera_id='usb-0', image_size=ImageSize(width=1280, height=720), tile_overlap=200)
+    with pytest.raises(ValueError, match='neighbour'):
+        CameraConfiguration(main=tiled, front=None, back=None)
+    with pytest.raises(ValueError, match='only main cameras'):
+        CameraConfiguration(main=None, front=tiled, back=None)
+    with pytest.raises(ValueError, match='only main cameras'):
+        CameraConfiguration(main=None, front=None, back=None, engineering=[tiled])
+
+
+def test_only_main_cameras_take_a_dead_zone():
+    """Only plant detection reads a dead zone, and it detects on the main cameras alone."""
+    with_dead_zone = UsbCameraConfig(camera_id='usb-0', image_size=ImageSize(width=1280, height=720), dead_zone=40)
+    with pytest.raises(ValueError, match='dead_zone'):
+        CameraConfiguration(main=None, front=with_dead_zone, back=None)
+    with pytest.raises(ValueError, match='dead_zone'):
+        CameraConfiguration(main=None, front=None, back=None, engineering=[with_dead_zone])
 
 
 def test_stream_size_requires_a_calibration():

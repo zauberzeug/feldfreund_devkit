@@ -1,6 +1,6 @@
 """The robot's lamps: one class per lamp, a group per kind, and the setup building both kinds."""
 import abc
-from collections.abc import AsyncGenerator, Iterable, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 
 import rosys
@@ -78,13 +78,33 @@ class Light(rosys.hardware.Module, abc.ABC):
         self.log.debug('Setting duty cycle of %s to %s', self.name, duty_cycle)
 
     def developer_ui(self) -> None:
-        with ui.column():
+        with ui.column().classes('w-full'):
             ui.label(self.name.replace('_', ' ').title()).classes('text-center text-bold')
             with ui.button_group():
                 ui.button('ON', on_click=self.turn_on)
                 ui.button('OFF', on_click=self.turn_off)
-            ui.slider(min=0, max=1, step=0.01, on_change=lambda e: self.set_duty_cycle(e.value)) \
-                .bind_value_from(self, '_duty_cycle')
+            with ui.row().classes('w-full items-center no-wrap gap-4'):
+                ui.slider(min=0, max=1, step=0.01, on_change=lambda e: self.set_duty_cycle(e.value)) \
+                    .bind_value_from(self, '_duty_cycle').classes('grow')
+                self._pwm_label()
+
+    def _pwm_label(self) -> None:
+        ui.label().bind_text_from(self, '_duty_cycle',
+                                  backward=lambda duty_cycle: f'{self._convert_duty_cycle_to_lizard(duty_cycle)}/{LIZARD_FULL_DUTY}') \
+            .classes('text-xs text-grey-7 tabular-nums text-right').style('min-width: 7ch') \
+            .tooltip('PWM duty sent to Lizard')
+
+    @staticmethod
+    def _convert_duty_cycle_to_lizard(duty_cycle: float) -> int:
+        """Convert the duty cycle to Lizard's PwmOutput duty, where 256 keeps the output on for the whole period.
+
+        :param duty_cycle: float between 0 and 1
+        :return: int between 0 and 256
+        :raises ValueError: if duty cycle is not between 0 and 1
+        """
+        if not 0 <= duty_cycle <= 1:
+            raise ValueError('duty cycle must be between 0 and 1')
+        return int(duty_cycle * LIZARD_FULL_DUTY)
 
 
 class Lights:
@@ -188,25 +208,13 @@ class LightHardware(Light, rosys.hardware.ModuleHardware, SafetyMixin):
     def disable_code(self) -> str:
         return f'{self.name}.disable();'
 
-    @staticmethod
-    def _convert_duty_cycle_to_lizard(duty_cycle: float) -> int:
-        """Convert the duty cycle to Lizard's PwmOutput duty, where 256 keeps the output on for the whole period.
-
-        :param duty_cycle: float between 0 and 1
-        :return: int between 0 and 256
-        :raises ValueError: if duty cycle is not between 0 and 1
-        """
-        if not 0 <= duty_cycle <= 1:
-            raise ValueError('duty cycle must be between 0 and 1')
-        return int(duty_cycle * LIZARD_FULL_DUTY)
-
     async def turn_on(self) -> None:
         """Turn on the light if the robot brain is ready."""
         if not self.robot_brain.is_ready:
             self.log.error('Turning on light failed. Robot Brain is not ready.')
             return
         await super().turn_on()
-        await self.robot_brain.send(f'{self.name}.on()')
+        await self._send(f'{self.name}.on()')
 
     async def turn_off(self) -> None:
         """Turn off the light if the robot brain is ready."""
@@ -214,7 +222,7 @@ class LightHardware(Light, rosys.hardware.ModuleHardware, SafetyMixin):
             self.log.error('Turning off light failed. Robot Brain is not ready.')
             return
         await super().turn_off()
-        await self.robot_brain.send(f'{self.name}.off()')
+        await self._send(f'{self.name}.off()')
 
     async def set_duty_cycle(self, duty_cycle: float) -> None:
         """Set the duty cycle of the light if the robot brain is ready."""
@@ -224,7 +232,11 @@ class LightHardware(Light, rosys.hardware.ModuleHardware, SafetyMixin):
             self.log.error('Setting duty cycle failed. Robot Brain is not ready.')
             return
         await super().set_duty_cycle(duty_cycle)
-        await self.robot_brain.send(f'{self.name}.duty={self._convert_duty_cycle_to_lizard(self.duty_cycle)};')
+        await self._send(f'{self.name}.duty={self._convert_duty_cycle_to_lizard(self.duty_cycle)};')
+
+    async def _send(self, command: str) -> None:
+        """Send the lamp a Lizard command; a subclass sends it to wherever its lamp sits."""
+        await self.robot_brain.send(command)
 
 
 class WorkLightHardwareMosfet(Light, rosys.hardware.ModuleHardware, SafetyMixin):
@@ -278,11 +290,14 @@ class WorkLightHardwareMosfet(Light, rosys.hardware.ModuleHardware, SafetyMixin)
         raise RuntimeError(f'{self.name} burns at a fixed brightness and cannot be dimmed')
 
     def developer_ui(self) -> None:
-        with ui.column():
+        with ui.column().classes('w-full'):
             ui.label(self.name.replace('_', ' ').title()).classes('text-center text-bold')
-            with ui.button_group():
-                ui.button('ON', on_click=self.turn_on)
-                ui.button('OFF', on_click=self.turn_off)
+            with ui.row().classes('w-full items-center no-wrap'):
+                with ui.button_group():
+                    ui.button('ON', on_click=self.turn_on)
+                    ui.button('OFF', on_click=self.turn_off)
+                ui.space()
+                self._pwm_label()
 
 
 class LightSimulation(Light, rosys.hardware.ModuleSimulation):
@@ -310,7 +325,9 @@ def light_modules(*groups: Lights | None) -> list[Light]:
 def setup_light_hardware(work_light_configs: WorkLightConfigurations,
                          headlight_configs: HeadlightConfigurations, *,
                          robot_brain: rosys.hardware.RobotBrain,
-                         expander: rosys.hardware.ExpanderHardware) -> tuple[Lights | None, Lights | None]:
+                         expander: rosys.hardware.ExpanderHardware | None,
+                         create: Callable[..., LightHardware] = LightHardware,
+                         ) -> tuple[Lights | None, Lights | None]:
     """Build the work lights and headlights, assigning each lamp a free LEDC channel on its chip.
 
     Lamps share one LEDC timer; only the channel number must be unique per chip (`on_expander`).
@@ -325,13 +342,14 @@ def setup_light_hardware(work_light_configs: WorkLightConfigurations,
     :param work_light_configs: the robot's work light configurations, a single one, or none
     :param headlight_configs: the robot's headlight configurations, a single one, or none
     :param robot_brain: the robot brain driving the lamps
-    :param expander: the port expander carrying the lamps configured to sit on it
+    :param expander: the port expander carrying the lamps configured to sit on it, or None if the robot has none
+    :param create: the class of a PWM lamp, for a caller that brings its own
     :return: the work lights and the headlights, each None if the robot has none of that kind
     :raises NotImplementedError: if a configuration type is unknown
     :raises ValueError: if two lamps share a name or a chip runs out of LEDC channels
     """
-    work_configs = _as_light_configs(work_light_configs)
-    headlight_light_configs = _as_light_configs(headlight_configs)
+    work_configs = as_light_configs(work_light_configs)
+    headlight_light_configs = as_light_configs(headlight_configs)
     _check_unique_names(work_configs, headlight_light_configs)
     next_channel: dict[bool, int] = {}
     groups: tuple[list[Light], list[Light]] = ([], [])
@@ -342,10 +360,10 @@ def setup_light_hardware(work_light_configs: WorkLightConfigurations,
                 if channel >= LEDC_CHANNELS_PER_CHIP:
                     raise ValueError(f'light "{config.name}" finds no free LEDC channel on its chip')
                 next_channel[config.on_expander] = channel + 1
-                lights.append(LightHardware(config, robot_brain,
-                                            expander=expander if config.on_expander else None,
-                                            ledc_timer=SHARED_LEDC_TIMER,
-                                            ledc_channel=channel))
+                lights.append(create(config, robot_brain,
+                                     expander=expander if config.on_expander else None,
+                                     ledc_timer=SHARED_LEDC_TIMER,
+                                     ledc_channel=channel))
             elif isinstance(config, WorkLightMosfetConfiguration):
                 lights.append(WorkLightHardwareMosfet(config, robot_brain,
                                                       expander=expander if config.on_expander else None))
@@ -364,7 +382,7 @@ def setup_light_simulation(work_light_configs: WorkLightConfigurations,
     :return: the work lights and the headlights, each None if the robot has none of that kind
     :raises ValueError: if two lamps share a name
     """
-    _check_unique_names(_as_light_configs(work_light_configs), _as_light_configs(headlight_configs))
+    _check_unique_names(as_light_configs(work_light_configs), as_light_configs(headlight_configs))
     return (_simulate_group(work_light_configs, title=WORK_LIGHT_TITLE),
             _simulate_group(headlight_configs, title=HEADLIGHT_TITLE))
 
@@ -382,13 +400,13 @@ def _check_unique_names(work_configs: Sequence[LightConfiguration | WorkLightMos
 
 
 def _simulate_group(configs: WorkLightConfigurations | HeadlightConfigurations, *, title: str) -> Lights | None:
-    light_configs = _as_light_configs(configs)
+    light_configs = as_light_configs(configs)
     if not light_configs:
         return None
     return Lights((LightSimulation(config) for config in light_configs), title=title)
 
 
-def _as_light_configs(configs: WorkLightConfigurations) -> list[LightConfiguration | WorkLightMosfetConfiguration]:
+def as_light_configs(configs: WorkLightConfigurations) -> list[LightConfiguration | WorkLightMosfetConfiguration]:
     """Read a lamp field that may hold a single configuration, a sequence of them or nothing.
 
     :param configs: the value a robot configured for one of its lamp fields

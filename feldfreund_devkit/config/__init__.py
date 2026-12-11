@@ -10,6 +10,7 @@ from .camera_configuration import (
     CameraSlotConfig,
     MjpegCameraConfig,
     RtspCameraConfig,
+    TilingGoals,
     UsbCameraConfig,
     create_calibration,
 )
@@ -74,6 +75,7 @@ __all__ = [
     'RobotFootprint',
     'RtspCameraConfig',
     'Secrets',
+    'TilingGoals',
     'TracksConfiguration',
     'UsbCameraConfig',
     'WorkLightConfigurations',

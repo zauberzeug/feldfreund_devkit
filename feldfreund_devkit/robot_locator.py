@@ -9,29 +9,30 @@ from nicegui import Event, ui
 from rosys.driving import PoseProvider, VelocityProvider
 from rosys.geometry import Frame3d, FrameProvider, Pose, Pose3d, Rotation, Velocity
 from rosys.hardware import Gnss, GnssMeasurement, GnssSimulation, Imu, ImuMeasurement, Wheels, WheelsSimulation
+from rosys.hardware.gnss import GpsQuality
 
-from .config import GnssConfiguration
+from .config import GnssConfiguration, TracksConfiguration
 
 
 class RobotLocator(rosys.persistence.Persistable, FrameProvider, PoseProvider, VelocityProvider):
     """Extended Kalman filter for robot pose estimation using odometry, GNSS, and IMU."""
 
-    R_ODOM_LINEAR = 0.1
+    R_ODOM_ALONG = 6e-4
+    """Variance in m² that each metre of track travel adds along the robot's heading."""
+    R_ODOM_ACROSS = 2.5e-4
+    """Variance in m² that each metre of track travel adds across the robot's heading."""
     R_ODOM_ANGULAR = 0.097
     R_IMU_ANGULAR = 0.01
-    ODOMETRY_ANGULAR_WEIGHT = 0.1
+    IMU_HOLD_DURATION = 0.2
+    """Seconds an IMU turn rate is held for the wheel steps in between; after that the wheels take over."""
+    IMU_FROZEN_TURN_RATE = 0.05
+    """Wheel turn rate in rad/s above which an IMU orientation that stays put for ``IMU_HOLD_DURATION`` counts as frozen."""
     POSE_HISTORY_DURATION = 2.0
     """Seconds of past pose estimates kept for time-based lookups via :meth:`state_at`."""
-    VELOCITY_SMOOTHING_DURATION = 0.2
-    """Window over which the filtered pose is differenced into the emitted ``VELOCITY_MEASURED`` velocity."""
-    VELOCITY_GAP_THRESHOLD = 0.5
-    """A gap between consecutive pose estimates above this (e.g. a standstill, during which no history is
-    recorded) is treated as a discontinuity the velocity is not differenced across. Kept separate from
-    ``VELOCITY_SMOOTHING_DURATION`` so tuning the smoothing window can't make a normal sample interval look
-    like a gap; must stay comfortably above the odometry sample interval (else every step reads as a gap)."""
 
     def __init__(self,
                  wheels: Wheels, *,
+                 track_width: float = TracksConfiguration.width,
                  gnss: Gnss | None = None,
                  imu: Imu | None = None,
                  gnss_config: GnssConfiguration | None = None) -> None:
@@ -40,6 +41,7 @@ class RobotLocator(rosys.persistence.Persistable, FrameProvider, PoseProvider, V
         self.log = logging.getLogger('feldfreund.robot_locator')
 
         self._wheels = wheels
+        self._track_width = track_width
         self._gnss = gnss
         self._imu = imu
         self._gnss_config = gnss_config
@@ -62,18 +64,28 @@ class RobotLocator(rosys.persistence.Persistable, FrameProvider, PoseProvider, V
         """Emitted when the pose frame has been updated (argument: the new pose frame)."""
 
         self.VELOCITY_MEASURED: Event[list[Velocity]] = Event()
-        """Emitted per processed wheel velocity with the filtered velocity (argument: list of ``Velocity``)."""
+        """Emitted per processed wheel velocity with the speed the pose moves at (argument: list of ``Velocity``)."""
         self._velocity = Velocity(linear=0.0, angular=0.0, time=self._pose_timestamp)
 
-        self._ignore_gnss = gnss is None
-        self._ignore_imu = imu is None
-        self._auto_tilt_correction = True
-        self._r_odom_linear = self.R_ODOM_LINEAR
-        self._r_odom_angular = self.R_ODOM_ANGULAR
-        self._r_imu_angular = self.R_IMU_ANGULAR
-        self._odometry_angular_weight = self.ODOMETRY_ANGULAR_WEIGHT
+        self.ignore_gnss = gnss is None
+        self.ignore_imu = imu is None
+        self.auto_tilt_correction = True
+        """Whether GNSS fixes are corrected for the antenna's tilt as the IMU reports it."""
+        self.r_odom_along = self.R_ODOM_ALONG
+        """Variance in m² that each metre of track travel adds along the robot's heading."""
+        self.r_odom_across = self.R_ODOM_ACROSS
+        """Variance in m² that each metre of track travel adds across the robot's heading."""
+        self.r_odom_angular = self.R_ODOM_ANGULAR
+        """Process noise of the wheels' turn rate in rad/s."""
+        self.r_imu_angular = self.R_IMU_ANGULAR
+        """Process noise of the IMU's turn rate in rad/s."""
 
         self._previous_imu_measurement: ImuMeasurement | None = None
+        self._imu_angular_velocity: float | None = None
+        self._imu_angular_velocity_time = 0.0
+        self._imu_rotation_change_time = 0.0
+        self._imu_frozen = False
+        self._moving_since: float | None = None
 
         self._wheels.VELOCITY_MEASURED.subscribe(self._handle_velocity_measurement)
         if self._gnss is not None:
@@ -90,7 +102,7 @@ class RobotLocator(rosys.persistence.Persistable, FrameProvider, PoseProvider, V
 
     @property
     def velocity(self) -> Velocity:
-        """Last emitted filtered velocity."""
+        """Last emitted velocity: the wheel speed the pose was just integrated with."""
         return self._velocity
 
     @property
@@ -151,40 +163,43 @@ class RobotLocator(rosys.persistence.Persistable, FrameProvider, PoseProvider, V
 
     def backup_to_dict(self) -> dict[str, Any]:
         return {
-            'r_odom_linear': self._r_odom_linear,
-            'r_odom_angular': self._r_odom_angular,
-            'r_imu_angular': self._r_imu_angular,
-            'odometry_angular_weight': self._odometry_angular_weight,
+            'r_odom_along': self.r_odom_along,
+            'r_odom_across': self.r_odom_across,
+            'r_odom_angular': self.r_odom_angular,
+            'r_imu_angular': self.r_imu_angular,
         }
 
     def restore_from_dict(self, data: dict[str, Any]) -> None:
-        self._r_odom_linear = data.get('r_odom_linear', self.R_ODOM_LINEAR)
-        self._r_odom_angular = data.get('r_odom_angular', self.R_ODOM_ANGULAR)
-        self._r_imu_angular = data.get('r_imu_angular', self.R_IMU_ANGULAR)
-        self._odometry_angular_weight = data.get('odometry_angular_weight', self.ODOMETRY_ANGULAR_WEIGHT)
+        self.r_odom_along = data.get('r_odom_along', self.R_ODOM_ALONG)
+        self.r_odom_across = data.get('r_odom_across', self.R_ODOM_ACROSS)
+        self.r_odom_angular = data.get('r_odom_angular', self.R_ODOM_ANGULAR)
+        self.r_imu_angular = data.get('r_imu_angular', self.R_IMU_ANGULAR)
 
     async def _handle_velocity_measurement(self, velocities: list[Velocity]) -> None:
         """Implements the 'prediction' step of the Kalman filter."""
         for velocity in velocities:
             dt = velocity.time - self._pose_timestamp
             self._pose_timestamp = velocity.time
-            if (not self._first_prediction_done) and (self._imu is not None):
-                self._previous_imu_measurement = self._imu.last_measurement
-
             if velocity.linear == 0 and velocity.angular == 0 and self._first_prediction_done:
                 # NOTE: The robot is not moving, so we don't need to update the state
+                self._previous_imu_measurement = self._imu.last_measurement if self._imu is not None else None
+                self._imu_angular_velocity = None
+                self._imu_rotation_change_time = rosys.time()
+                self._imu_frozen = False
+                self._moving_since = None
                 self._emit_velocity(Velocity(linear=0.0, angular=0.0, time=velocity.time))
                 continue
 
+            if self._moving_since is None:
+                self._moving_since = velocity.time
             v = velocity.linear
             omega = velocity.angular
-            r_angular = self._r_odom_angular
-            if not self._ignore_imu and self._imu is not None:
-                imu_omega = self._get_imu_angular_velocity()
+            r_angular = self.r_odom_angular
+            if not self.ignore_imu and self._imu is not None:
+                imu_omega = self._get_imu_angular_velocity(omega)
                 if imu_omega is not None:
-                    v, omega = self._combine_odom_imu(v, omega, imu_omega)
-                    r_angular = self._odometry_angular_weight * self._r_odom_angular + \
-                        (1 - self._odometry_angular_weight) * self._r_imu_angular
+                    omega = imu_omega
+                    r_angular = self.r_imu_angular
 
             theta = self._x[2, 0]
             theta_new = theta + omega * dt
@@ -200,86 +215,78 @@ class RobotLocator(rosys.persistence.Persistable, FrameProvider, PoseProvider, V
                 [0, 0, 1],
             ])
 
-            R = np.array([
-                [(self._r_odom_linear * dt * np.cos(theta_avg))**2, 0, 0],
-                [0, (self._r_odom_linear * dt * np.sin(theta_avg))**2, 0],
-                [0, 0, (r_angular * dt)**2]
-            ])
+            R = np.zeros((3, 3))
+            R[:2, :2] = self._position_noise(v=v, omega=omega, heading=theta_avg, dt=dt)
+            R[2, 2] = (r_angular * dt)**2
             self._Sxx = F @ self._Sxx @ F.T + R
+            # velocity first: an odometer anchored on POSE_UPDATED must already hold this step
+            self._emit_velocity(Velocity(linear=v, angular=omega, time=velocity.time))
             self._update_frame()
             self._first_prediction_done = True
-            self._emit_velocity(self._estimate_velocity())
+
+    def _position_noise(self, *, v: float, omega: float, heading: float, dt: float) -> np.ndarray:
+        """Position variance added by one prediction step, growing with the distance the tracks travel.
+
+        Counting the tracks rather than the body lets a turn on the spot, where the tracks scrub most, add noise too.
+        """
+        track_travel = (abs(v) + self._track_width / 2 * abs(omega)) * dt
+        rotation = np.array([[np.cos(heading), -np.sin(heading)],
+                             [np.sin(heading), np.cos(heading)]])
+        return rotation @ np.diag([self.r_odom_along, self.r_odom_across]) @ rotation.T * track_travel
 
     def _emit_velocity(self, velocity: Velocity) -> None:
         self._velocity = velocity
         self.VELOCITY_MEASURED.emit([velocity])
 
-    def _estimate_velocity(self) -> Velocity:
-        """Estimate a smoothed velocity by differencing the filtered pose over a short window.
+    def _get_imu_angular_velocity(self, wheel_omega: float) -> float | None:
+        """The IMU's turn rate between its last two measurements, held for the wheel steps until the next one.
 
-        Differencing the EKF pose (instead of forwarding the raw wheel speed) yields a velocity that
-        reflects the IMU blend and GNSS corrections folded into the state. The window spreads a discrete
-        GNSS correction jump over several samples rather than emitting it as a single-step spike.
-
-        The walk back stops at the first gap larger than ``VELOCITY_GAP_THRESHOLD`` (e.g. a standstill,
-        during which no history is recorded), so velocity is never differenced across the gap; otherwise
-        the window would straddle the standstill and under-report the resumed speed. It returns zero for
-        one sample, then recovers.
+        ``None`` leaves the turn rate to the wheels: before the first rate, once the hold has expired, and while
+        the wheels turn but the IMU orientation stays put, as with a failed IMU whose last values keep being reported.
+        Once such an IMU moves again, its first changed measurement only becomes the new starting point.
         """
-        newest_time, newest_x, _ = self._pose_history[-1]
-        target_time = newest_time - self.VELOCITY_SMOOTHING_DURATION
-        earlier_time, earlier_x = newest_time, newest_x
-        previous_time = newest_time
-        for entry_time, entry_x, _ in reversed(self._pose_history):
-            if previous_time - entry_time > self.VELOCITY_GAP_THRESHOLD:
-                break  # consecutive gap exceeds the threshold (e.g. a standstill) — don't difference across it
-            earlier_time, earlier_x, previous_time = entry_time, entry_x, entry_time
-            if entry_time <= target_time:
-                break
-        dt = newest_time - earlier_time
-        if dt <= 0:
-            return Velocity(linear=0.0, angular=0.0, time=newest_time)
-        dx = newest_x[0, 0] - earlier_x[0, 0]
-        dy = newest_x[1, 0] - earlier_x[1, 0]
-        dyaw = rosys.helpers.angle(earlier_x[2, 0], newest_x[2, 0])
-        direction = earlier_x[2, 0] + dyaw / 2  # average heading over the window for the forward projection
-        linear = (dx * np.cos(direction) + dy * np.sin(direction)) / dt
-        angular = dyaw / dt
-        return Velocity(linear=linear, angular=angular, time=newest_time)
-
-    def _get_imu_angular_velocity(self) -> float | None:
-        if self._previous_imu_measurement is None or self._imu is None or self._imu.last_measurement is None:
+        if self._imu is None or self._imu.last_measurement is None:
             return None
         new_imu_measurement = self._imu.last_measurement
-        imu_dtheta = rosys.helpers.angle(self._previous_imu_measurement.rotation.yaw,
-                                         new_imu_measurement.rotation.yaw)
-        imu_dt = new_imu_measurement.time - self._previous_imu_measurement.time
-        imu_angular_velocity = imu_dtheta / imu_dt if imu_dt > 0 else None
-        self._previous_imu_measurement = new_imu_measurement
-        return imu_angular_velocity
-
-    def _combine_odom_imu(self, odometry_v: float, odometry_omega: float, imu_omega: float) -> tuple[float, float]:
-        """Linear combination of odometry and IMU angular velocity.
-        The linear velocity is adjusted based on the angular velocity difference (indicating a slip)."""
-        v = odometry_v
-        ow = self._odometry_angular_weight
-        omega = ow * odometry_omega + (1 - ow) * imu_omega
-        # Adjust linear velocity based on angular velocity difference
-        angular_difference = abs(odometry_omega - imu_omega)
-        correction_factor = 1.0 / (1.0 + angular_difference)
-        v = ow * v + (1.0 - ow) * (v * correction_factor)
-        return v, omega
+        if self._previous_imu_measurement is None:
+            self._previous_imu_measurement = new_imu_measurement
+            self._imu_rotation_change_time = rosys.time()
+            return None
+        # the robot stood still until it moved off, so the yaw changed only since then
+        turn_start = max(self._previous_imu_measurement.time, self._moving_since or 0.0)
+        imu_dt = new_imu_measurement.time - turn_start
+        if imu_dt > 0:
+            if new_imu_measurement.rotation != self._previous_imu_measurement.rotation:
+                self._imu_rotation_change_time = rosys.time()
+                if self._imu_frozen:
+                    # the wheels already turned the heading while frozen, so the yaw missed meanwhile must not count
+                    self._imu_frozen = False
+                    self._previous_imu_measurement = new_imu_measurement
+                    self._imu_angular_velocity = None
+                    return None
+            imu_dtheta = rosys.helpers.angle(self._previous_imu_measurement.rotation.yaw,
+                                             new_imu_measurement.rotation.yaw)
+            self._imu_angular_velocity = imu_dtheta / imu_dt
+            self._imu_angular_velocity_time = rosys.time()
+            self._previous_imu_measurement = new_imu_measurement
+        now = rosys.time()
+        if now - self._imu_angular_velocity_time > self.IMU_HOLD_DURATION:
+            return None
+        if abs(wheel_omega) > self.IMU_FROZEN_TURN_RATE and now - self._imu_rotation_change_time > self.IMU_HOLD_DURATION:
+            self._imu_frozen = True
+            return None
+        return self._imu_angular_velocity
 
     def _handle_gnss_measurement(self, gnss_measurement: GnssMeasurement) -> None:
         """Triggers the 'update' step of the Kalman filter."""
-        if self._ignore_gnss:
+        if self.ignore_gnss:
             return
         if not np.isfinite(gnss_measurement.heading_std_dev):
             # normally we would only handle the position if no heading is available,
             # but the Feldfreund needs the rtk accuracy to function properly
             return
         pose, r_xy, r_theta = self._get_local_pose_and_uncertainty(gnss_measurement)
-        if self._auto_tilt_correction and isinstance(self._imu, Imu) and not self._ignore_imu and self._imu.last_measurement is not None:
+        if self.auto_tilt_correction and isinstance(self._imu, Imu) and not self.ignore_imu and self._imu.last_measurement is not None:
             pose = self._correct_gnss_with_imu(pose)
         # The measurement reflects the pose at the moment of the fix, so compare it against the
         # estimate from that time instead of the live pose. Fusing against the live pose would pull
@@ -291,12 +298,21 @@ class RobotLocator(rosys.persistence.Persistable, FrameProvider, PoseProvider, V
         fix_time = rosys.time() + gnss_measurement.age
         reference, _ = self.state_at(fix_time)
         yaw_measurement = reference.yaw + rosys.helpers.angle(reference.yaw, pose.yaw)
-        z = [[pose.x], [pose.y], [yaw_measurement]]
-        h = [[reference.x], [reference.y], [reference.yaw]]
-        H = np.eye(3)
         variance = np.array([r_xy, r_xy, r_theta], dtype=np.float64)**2
-        Q = np.diag(variance)
+        if gnss_measurement.gps_quality == GpsQuality.RTK_FIXED:
+            z = [[pose.x], [pose.y], [yaw_measurement]]
+            h = [[reference.x], [reference.y], [reference.yaw]]
+            H = np.eye(3)
+            Q = np.diag(variance)
+        else:
+            # without RTK fixed the position sits offset by decimetres for minutes; only its uncertainty is honest
+            z = [[yaw_measurement]]
+            h = [[reference.yaw]]
+            H = np.array([[0.0, 0.0, 1.0]])
+            Q = np.diag(variance[2:])
         self._update(z=np.array(z), h=np.array(h), H=H, Q=Q)
+        self._keep_pose_variance_at_least(variance)
+        self._update_frame()
 
     def _get_local_pose_and_uncertainty(self, gnss_measurement: GnssMeasurement) -> tuple[Pose, float, float]:
         pose = gnss_measurement.pose.to_local()
@@ -332,7 +348,15 @@ class RobotLocator(rosys.persistence.Persistable, FrameProvider, PoseProvider, V
         A = np.eye(self._Sxx.shape[0]) - K @ H
         self._Sxx = A @ self._Sxx @ A.T + K @ Q @ K.T
         self._Sxx = (self._Sxx + self._Sxx.T) / 2  # remove residual asymmetry from floating-point error
-        self._update_frame()
+
+    def _keep_pose_variance_at_least(self, floor: np.ndarray) -> None:
+        """Raise the x, y and yaw variances to ``floor`` where they have fallen below it.
+
+        A GNSS error persists for minutes, so a hundred fixes know the pose no better than one does;
+        fused as independent measurements they would shrink the variance without bound.
+        """
+        shortfall = np.maximum(floor - np.diag(self._Sxx), 0.0)
+        self._Sxx += np.diag(shortfall)
 
     def _update_frame(self) -> None:
         self._pose_frame.x = self._x[0, 0]
@@ -362,7 +386,7 @@ class RobotLocator(rosys.persistence.Persistable, FrameProvider, PoseProvider, V
         r_theta = 0.0
         if isinstance(self._wheels, WheelsSimulation):
             self._wheels.pose = reset_pose
-        if self._gnss is not None and not self._ignore_gnss:
+        if self._gnss is not None and not self.ignore_gnss:
             try:
                 # pylint: disable=protected-access
                 if isinstance(self._gnss, GnssSimulation):
@@ -375,11 +399,11 @@ class RobotLocator(rosys.persistence.Persistable, FrameProvider, PoseProvider, V
                     self._gnss._latency = last_latency
                 # pylint: enable=protected-access
             except TimeoutError:
-                self.log.error('GNSS timeout while resetting position. Activate _ignore_gnss to use zero position.')
+                self.log.error('GNSS timeout while resetting position. Activate ignore_gnss to use zero position.')
                 return
             except AssertionError:
                 self.log.error('''GNSS measurement is not available while resetting position.
-                               Activate _ignore_gnss to use zero position.''')
+                               Activate ignore_gnss to use zero position.''')
                 return
         self._reset(x=reset_pose.x, y=reset_pose.y, yaw=reset_pose.yaw, r_xy=r_xy, r_theta=r_theta)
 
@@ -406,24 +430,24 @@ class RobotLocator(rosys.persistence.Persistable, FrameProvider, PoseProvider, V
                 ui.label().bind_text_from(self, '_velocity', lambda v: f'ω: {np.rad2deg(v.angular):.1f}°/s')
 
             with ui.grid(columns=2).classes('w-full'):
-                ui.checkbox('Ignore GNSS', value=self._ignore_gnss).props('dense color=red').classes('col-span-2') \
-                    .bind_value_to(self, '_ignore_gnss').tooltip('Ignore GNSS measurements. When deactivated, reset the filter for better positioning.')
-                ui.checkbox('Ignore IMU', value=self._ignore_imu).props('dense color=red').classes('col-span-2') \
-                    .bind_value_to(self, '_ignore_imu')
-                ui.checkbox('Correct GNSS with IMU', value=self._auto_tilt_correction).props('dense').classes('col-span-2') \
-                    .bind_value_to(self, '_auto_tilt_correction')
+                ui.checkbox('Ignore GNSS', value=self.ignore_gnss).props('dense color=red').classes('col-span-2') \
+                    .bind_value(self, 'ignore_gnss').tooltip('Ignore GNSS measurements. When deactivated, reset the filter for better positioning.')
+                ui.checkbox('Ignore IMU', value=self.ignore_imu).props('dense color=red').classes('col-span-2') \
+                    .bind_value(self, 'ignore_imu')
+                ui.checkbox('Correct GNSS with IMU', value=self.auto_tilt_correction).props('dense').classes('col-span-2') \
+                    .bind_value(self, 'auto_tilt_correction')
                 with ui.column().classes('w-24 gap-0'):
-                    ui.number(label='R v linear', min=0, step=0.01, format='%.3f', suffix='m/s', value=self._r_odom_linear, on_change=self.request_backup) \
-                        .bind_value_to(self, '_r_odom_linear')
+                    ui.number(label='R along', min=0, step=1e-5, format='%.5f', suffix='m²/m', value=self.r_odom_along, on_change=self.request_backup) \
+                        .bind_value(self, 'r_odom_along')
                 with ui.column().classes('w-24 gap-0'):
-                    ui.number(label='R ω odom', min=0, step=0.01, format='%.3f', suffix='°/s', value=np.rad2deg(self._r_odom_angular), on_change=self.request_backup) \
-                        .bind_value_to(self, '_r_odom_angular', forward=np.deg2rad)  # type: ignore[arg-type]
+                    ui.number(label='R across', min=0, step=1e-5, format='%.5f', suffix='m²/m', value=self.r_odom_across, on_change=self.request_backup) \
+                        .bind_value(self, 'r_odom_across')
                 with ui.column().classes('w-24 gap-0'):
-                    ui.number(label='R ω imu', min=0, step=0.01, format='%.3f', suffix='°/s', value=np.rad2deg(self._r_imu_angular), on_change=self.request_backup) \
-                        .bind_value_to(self, '_r_imu_angular', forward=np.deg2rad)  # type: ignore[arg-type]
+                    ui.number(label='R ω odom', min=0, step=0.01, format='%.3f', suffix='°/s', value=np.rad2deg(self.r_odom_angular), on_change=self.request_backup) \
+                        .bind_value(self, 'r_odom_angular', forward=np.deg2rad, backward=np.rad2deg)  # type: ignore[arg-type]
                 with ui.column().classes('w-24 gap-0'):
-                    ui.number(label='ω odom weight', min=0, step=0.01, format='%.3f', value=self._odometry_angular_weight, on_change=self.request_backup) \
-                        .bind_value_to(self, '_odometry_angular_weight')
+                    ui.number(label='R ω imu', min=0, step=0.01, format='%.3f', suffix='°/s', value=np.rad2deg(self.r_imu_angular), on_change=self.request_backup) \
+                        .bind_value(self, 'r_imu_angular', forward=np.deg2rad, backward=np.rad2deg)  # type: ignore[arg-type]
 
             ui.button('Reset', on_click=self.reset) \
                 .tooltip('Reset the position to the GNSS measurement or zero position if GNSS is not available or ignored.')

@@ -8,16 +8,19 @@ class StatusControlHardware(ModuleHardware):
     """Reads the status of the robot's power distribution."""
 
     def __init__(self, robot_brain: RobotBrain, *,
-                 expander: ExpanderHardware,
+                 expander: ExpanderHardware | None,
                  rdyp_pin: int = 39,
                  vdp_pin: int = 39,
                  ) -> None:
+        """
+        :param expander: the port expander with the VDP input, or None if the input sits on the main chip
+        """
         self.rdyp_status: bool = False
         self.vdp_status: bool = False
         self.heap: int = 0
         lizard_code = remove_indentation(f'''
             rdyp_status = Input({rdyp_pin})
-            vdp_status = {expander.name + "."}Input({vdp_pin})
+            vdp_status = {expander.name + "." if expander else ""}Input({vdp_pin})
         ''')
         core_message_fields = [
             'rdyp_status.level',

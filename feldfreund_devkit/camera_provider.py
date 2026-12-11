@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Literal
 
 import rosys
@@ -18,6 +19,7 @@ from .config import (
     CameraSlotConfig,
     MjpegCameraConfig,
     RtspCameraConfig,
+    TilingGoals,
     UsbCameraConfig,
 )
 from .interface.components import status_bulb
@@ -58,7 +60,7 @@ class CameraProvider:
     RECONNECT_INTERVAL = 10
 
     def __init__(self, config: CameraConfiguration | None, *, frame_provider: FrameProvider | None = None) -> None:
-        """Config-driven camera provider with named role slots (main, front, back, left, right).
+        """Config-driven camera provider with named role slots (main, front, back, left, right, engineering).
 
         :param config: Optional camera configuration. If None, the provider will not attempt to connect to any cameras.
         :param frame_provider: Optional frame provider to link calibrated camera extrinsics to.
@@ -66,12 +68,15 @@ class CameraProvider:
         self.log = logging.getLogger('feldfreund.camera_provider')
         self._config = config
         self._should_be_connected: dict[str, bool] = {}
+        self._slot_configs: dict[str, CameraSlotConfig] = {}
         self.mains: list[rosys.vision.CalibratableCamera] = self._setup_mains()
+        self.engineering: list[rosys.vision.CalibratableCamera] = self._setup_engineering()
         self.front = self._setup('front')
         self.back = self._setup('back')
         self.left = self._setup('left')
         self.right = self._setup('right')
-        cameras = [cam for cam in (*self.mains, self.front, self.back, self.left, self.right) if cam is not None]
+        cameras = [cam for cam in (*self.mains, *self.engineering, self.front, self.back, self.left, self.right)
+                   if cam is not None]
         ids = [cam.id for cam in cameras]
         duplicate_ids = sorted({cam_id for cam_id in ids if ids.count(cam_id) > 1})
         if duplicate_ids:
@@ -88,7 +93,7 @@ class CameraProvider:
     def slot_config(self, name: CameraPosition) -> CameraSlotConfig | None:
         """Get the CameraSlotConfig for a given position.
 
-        For ``'main'``, returns the first configured main; use ``main_slot_configs`` for the full list.
+        For ``'main'``, returns the leftmost main; use ``main_slot_configs`` for the full list.
         """
         if self._config is None:
             return None
@@ -106,17 +111,46 @@ class CameraProvider:
                 return self._config.right
         return None
 
+    def slot_config_of(self, camera_id: str) -> CameraSlotConfig | None:
+        """The slot configuration the camera with the given id was built from; None for unknown ids."""
+        return self._slot_configs.get(camera_id)
+
     @property
     def main_slot_configs(self) -> list[CameraSlotConfig]:
-        """Normalized list of main camera slot configurations (empty when none configured)."""
+        """Main camera slot configurations from the robot's left to its right (empty when none configured).
+
+        A slot without a calibration has no position and keeps its configured place behind the others.
+        """
         if self._config is None or self._config.main is None:
             return []
-        return list(self._config.main) if isinstance(self._config.main, list) else [self._config.main]
+        configs = self._config.main if isinstance(self._config.main, list) else [self._config.main]
+        return sorted(configs, key=lambda slot: -slot.calibration.extrinsics.y
+                      if slot.calibration is not None else math.inf)
+
+    @property
+    def tiling(self) -> TilingGoals | None:
+        """What the main cameras' detection tiles should achieve when they are computed anew, ``None`` where the
+        config sets no goals."""
+        return None if self._config is None else self._config.tiling
+
+    @property
+    def engineering_slot_configs(self) -> list[CameraSlotConfig]:
+        """Engineering camera slot configurations (empty when none configured)."""
+        return [] if self._config is None else list(self._config.engineering)
 
     @property
     def main(self) -> rosys.vision.CalibratableCamera | None:
-        """Primary main camera — the first of ``self.mains`` (used where a single camera is needed)."""
+        """Primary main camera — the leftmost of ``self.mains`` (used where a single camera is needed)."""
         return self.mains[0] if self.mains else None
+
+    @property
+    def slot_names(self) -> dict[str, str]:
+        """Each camera id's slot: ``main`` or ``main[i]``, ``engineering[i]``, or the circle-sight side."""
+        names = {camera.id: 'main' if len(self.mains) == 1 else f'main[{index}]'
+                 for index, camera in enumerate(self.mains)}
+        names.update({camera.id: f'engineering[{index}]' for index, camera in enumerate(self.engineering)})
+        names.update({camera.id: name for name, camera in self.circle_sight_cameras.items()})
+        return names
 
     @property
     def cameras(self) -> dict[str, rosys.vision.CalibratableCamera]:
@@ -172,12 +206,16 @@ class CameraProvider:
     def _setup_mains(self) -> list[rosys.vision.CalibratableCamera]:
         return [self._build_camera(c) for c in self.main_slot_configs]
 
+    def _setup_engineering(self) -> list[rosys.vision.CalibratableCamera]:
+        return [self._build_camera(c) for c in self.engineering_slot_configs]
+
     def _build_camera(self, slot_config: CameraSlotConfig) -> rosys.vision.CalibratableCamera:
         camera = self._create_camera(slot_config)
         calibration = slot_config.camera_calibration
         if calibration is not None:
             camera.calibration = calibration
         self._should_be_connected[camera.id] = slot_config.auto_connect
+        self._slot_configs[camera.id] = slot_config
         return camera
 
     def _create_camera(self, slot: CameraSlotConfig) -> rosys.vision.CalibratableCamera:
@@ -247,14 +285,11 @@ class CameraProvider:
         self.log.info('Camera scan complete')
 
     def developer_ui(self) -> None:
-        main_configs = self.main_slot_configs
-        slots: list[tuple[str, CalibratableCamera | None, CameraSlotConfig | None]] = []
-        if main_configs:
-            for i, (cam, cfg) in enumerate(zip(self.mains, main_configs, strict=True)):
-                label = 'main' if len(main_configs) == 1 else f'main[{i}]'
-                slots.append((label, cam, cfg))
-        else:
-            slots.append(('main', None, None))
+        names = self.slot_names
+        slots: list[tuple[str, CalibratableCamera | None, CameraSlotConfig | None]] = \
+            [(names[camera.id], camera, self.slot_config_of(camera.id)) for camera in (*self.mains, *self.engineering)]
+        if not self.mains:
+            slots.insert(0, ('main', None, None))
         slots.extend([
             ('front', self.front, self.slot_config('front')),
             ('back', self.back, self.slot_config('back')),
@@ -296,6 +331,18 @@ class CameraProvider:
                         ui.label(self._camera_config_name(slot_cfg))
             ui.button('Scan for cameras', on_click=self.scan)
 
+    def connection_switch(self, camera_id: str, text: str) -> ui.switch:
+        """Add a switch that connects or disconnects a camera, showing whether it is supposed to be connected.
+
+        It follows changes made elsewhere, e.g. with the button in the developer UI.
+
+        :param camera_id: Id of the camera to connect or disconnect.
+        :param text: Label of the switch.
+        """
+        return ui.switch(text, value=self._should_be_connected[camera_id],
+                         on_change=lambda e: self._switch_connection(camera_id, e.value)) \
+            .bind_value_from(self._should_be_connected, camera_id)
+
     def _connection_button(self, camera_id: str) -> None:
         """Add a button that connects or disconnects a camera, labeled with the action it offers.
 
@@ -304,17 +351,20 @@ class CameraProvider:
 
         :param camera_id: Id of the camera to connect or disconnect.
         """
-        async def toggle() -> None:
-            connected = not self._should_be_connected[camera_id]
-            try:
-                await self.set_connected(camera_id, connected)
-            except Exception as error:
-                action = 'connect' if connected else 'disconnect'
-                self.log.warning('Failed to %s camera %s', action, camera_id, exc_info=True)
-                rosys.notify(f'Failed to {action} camera {camera_id}: {error}', 'negative')
-
-        with ui.button(on_click=toggle).props('flat dense round size=sm') \
+        with ui.button(on_click=lambda: self._switch_connection(camera_id, not self._should_be_connected[camera_id])) \
+                .props('flat dense round size=sm') \
                 .bind_icon_from(self._should_be_connected, camera_id,
                                 backward=lambda connected: 'link_off' if connected else 'link'):
             ui.tooltip().bind_text_from(self._should_be_connected, camera_id,
                                         backward=lambda connected: 'Disconnect' if connected else 'Connect')
+
+    async def _switch_connection(self, camera_id: str, connected: bool) -> None:
+        """Connect or disconnect a camera unless it is already meant to be so, and notify about a failure."""
+        if connected == self._should_be_connected[camera_id]:
+            return
+        try:
+            await self.set_connected(camera_id, connected)
+        except Exception as error:
+            action = 'connect' if connected else 'disconnect'
+            self.log.warning('Failed to %s camera %s', action, camera_id, exc_info=True)
+            rosys.notify(f'Failed to {action} camera {camera_id}: {error}', 'negative')

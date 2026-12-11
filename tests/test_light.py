@@ -1,7 +1,10 @@
 import re
 
 import pytest
+from rosys.hardware import Module, RobotBrain, RobotHardware
 from rosys.hardware.communication import Communication
+from rosys.hardware.robot_brain import augment
+from rosys.testing import forward
 
 from feldfreund_devkit.config import (
     FeldfreundConfiguration,
@@ -13,7 +16,13 @@ from feldfreund_devkit.config import (
     WorkLightMosfetConfiguration,
 )
 from feldfreund_devkit.feldfreund import FeldfreundHardware, FeldfreundSimulation
-from feldfreund_devkit.hardware.light import Lights, LightSimulation
+from feldfreund_devkit.hardware.light import (
+    LightHardware,
+    Lights,
+    LightSimulation,
+    light_modules,
+    setup_light_hardware,
+)
 
 
 async def test_a_light_stays_on_until_the_last_user_leaves() -> None:
@@ -191,6 +200,35 @@ def test_a_work_light_and_a_headlight_of_the_same_name_are_rejected_in_simulatio
         FeldfreundSimulation(config)
 
 
+async def test_a_caller_can_bring_its_own_lamp_class(rosys_integration: None) -> None:
+    """Every PWM lamp is created as the caller's class, which may send the lamp's commands another way."""
+    sent: list[str] = []
+
+    class RelayedLight(LightHardware):
+        async def _send(self, command: str) -> None:
+            sent.append(command)
+
+    core = _CoreMessages()
+    robot_brain = RobotBrain(core, enable_esp_on_startup=False)
+    work_lights, headlights = setup_light_hardware(
+        LightConfiguration(name='work_light_front', pin=12, on_expander=False), None,
+        robot_brain=robot_brain, expander=None, create=RelayedLight)
+    assert work_lights is not None and headlights is None
+    modules: list[Module] = [*light_modules(work_lights)]
+    _robot = RobotHardware(modules, robot_brain)  # NOTE: keep alive for its updates
+    for millis in (1000, 1010):
+        core.incoming.append(f'core {millis}')
+        await forward(seconds=1.0)
+    assert robot_brain.is_ready
+
+    await work_lights.turn_on()
+    await work_lights.set_duty_cycle(0.5)
+    await work_lights.turn_off()
+
+    assert isinstance(work_lights['work_light_front'], RelayedLight)
+    assert sent == ['work_light_front.on()', 'work_light_front.duty=128;', 'work_light_front.off()']
+
+
 def _ledc_channels(robot: FeldfreundHardware) -> dict[str, int]:
     """Read back which LEDC channel each lamp was given from the generated Lizard code."""
     matches = re.findall(r'(\w+) = (?:\w+\.)?PwmOutput\(\d+, \d+, (\d+)\)', robot.robot_brain.lizard_code)
@@ -227,6 +265,17 @@ class _NoCommunication(Communication):
 
     async def read(self) -> str | None:
         return None
+
+
+class _CoreMessages(_NoCommunication):
+    """A core that sends the messages a test queues, which get the robot brain ready."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.incoming: list[str] = []
+
+    async def read(self) -> str | None:
+        return augment(self.incoming.pop(0)) if self.incoming else None
 
 
 class UnreliableLight(LightSimulation):
