@@ -52,6 +52,7 @@ class TestSystem(System):
         self.feldfreund.gnss._heading_std_dev = 1e-10
         self.feldfreund.gnss._latency = 0.0
         self.robot_locator = RobotLocator(self.feldfreund.wheels,
+                                          track_width=self.config.wheels.width,
                                           gnss=self.feldfreund.gnss,
                                           imu=self.feldfreund.imu,
                                           gnss_config=self.config.gnss)

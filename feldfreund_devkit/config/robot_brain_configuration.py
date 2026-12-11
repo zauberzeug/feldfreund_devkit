@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from typing import Literal
 
-SUPPORTED_BAUD_RATES = (115200, 230400, 460800, 921600)
+SUPPORTED_BAUD_RATES = (115200, 230400, 460800, 921600, 1000000, 1500000, 2000000, 3000000)
 
 
 @dataclass(kw_only=True)
@@ -22,16 +22,17 @@ class RobotBrainConfiguration:
         supported_lizard_versions: None
         serial_baud_rate: 115200
 
-    ``supported_lizard_versions`` is a PEP 440 version specifier like ``'<0.14.0'`` restricting which
-    Lizard versions can be downloaded and flashed. ``None`` allows all versions.
+    ``supported_lizard_versions`` maps a firmware project as ``core.version()`` names it (e.g. ``'lizard'``) to a PEP 440
+    version specifier like ``'<0.14.0'`` restricting what can be downloaded and flashed; a project not listed is refused.
+    ``None`` allows every project and version.
     """
     name: str
     enable_esp_on_startup: bool = False
     nand: bool = False
     swap_pins: bool = False
     heartbeat_interval: float = 0.5
-    supported_lizard_versions: str | None = None
-    serial_baud_rate: Literal[115200, 230400, 460800, 921600] = 115200
+    supported_lizard_versions: dict[str, str] | None = None
+    serial_baud_rate: Literal[115200, 230400, 460800, 921600, 1000000, 1500000, 2000000, 3000000] = 115200
     """Baud rate of the core console, one of the rates Lizard's ``core.set_baudrate`` accepts.
     It must match the rate persisted on the Robot Brain."""
 

@@ -1,4 +1,5 @@
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field, fields
 from typing import Literal
 
 from rosys.geometry import Pose3d, Rectangle, Rotation
@@ -48,7 +49,17 @@ class CameraSlotConfig:
     stream, in stream pixel coordinates, applied to the captured images via ``TransformableCamera``.
     ``calibration`` stays as fitted; ``camera_calibration`` derives the one matching the delivered
     images by scaling to the stream size and shifting the principal point by the crop.
-    ``rotation`` is currently not passed to the cameras.
+    ``rotation`` is a display orientation, clockwise; ``CameraProvider`` does not pass it to the camera.
+
+    ``tile_overlap`` cuts every delivered image of a main camera into two tiles side by side, which
+    plant detection treats as images of their own: the tile towards each sideways neighbour pairs
+    with that neighbour's. The two tiles are equally wide and share at least this many pixel columns, one more when
+    the width minus the overlap is odd; the full width makes both the whole image. ``None`` keeps the whole image,
+    used towards both neighbours.
+    ``dead_zone`` is the band along the left, right and top edge of the delivered images, in pixels, in which
+    plant detection ignores what a main camera detects: the ground projection is poor there and plants are cut
+    off. It does not apply where a tile is cut, inside the image. ``None`` leaves it to plant detection, and
+    only main cameras take one, as nothing else reads it.
 
     ``auto_connect`` set to ``False`` keeps the camera disconnected until the connection is
     requested explicitly, for example with the switch in the camera developer UI.
@@ -58,6 +69,8 @@ class CameraSlotConfig:
         rotation: ImageRotation.NONE
         stream_size: None (the calibration size or ``image_size``)
         crop: None
+        tile_overlap: None
+        dead_zone: None
         calibration: None
         image_size: None
         auto_connect: True
@@ -67,6 +80,8 @@ class CameraSlotConfig:
     rotation: ImageRotation = ImageRotation.NONE
     stream_size: ImageSize | None = None
     crop: Rectangle | None = None
+    tile_overlap: int | None = None
+    dead_zone: int | None = None
     calibration: Calibration | None = None
     image_size: ImageSize | None = None
     auto_connect: bool = True
@@ -81,6 +96,11 @@ class CameraSlotConfig:
         assert self.stream_size is not None
         if self.crop is not None:
             _validate_crop(self.crop, self.stream_size)
+        if self.tile_overlap is not None and not 0 <= self.tile_overlap <= self.width:
+            raise ValueError(f'tile_overlap must lie between 0 and the image width {self.width}, '
+                             f'got {self.tile_overlap}')
+        if self.dead_zone is not None and not 0 <= 2 * self.dead_zone < min(self.width, self.height):
+            raise ValueError(f'dead_zone must leave part of the {self.width}x{self.height} image, got {self.dead_zone}')
 
     @property
     def camera_calibration(self) -> Calibration | None:
@@ -189,20 +209,91 @@ class MjpegCameraConfig(CameraSlotConfig):
                 'ip': self.ip, 'resolution': (self.stream_size.width, self.stream_size.height)}
 
 
+MIN_TILE_SIZE = 32
+"""The smallest detection tile, in pixels, that tiling goals may ask for."""
+
+
+@dataclass(slots=True, kw_only=True, frozen=True)
+class TilingGoals:
+    """What the main cameras' detection tiles should achieve, for computing their stream sizes, crops and overlaps.
+
+    The work area is ``work_width`` across the robot, centred on ``work_center`` (its ``y``, left positive).
+    Every tile is ``tile_size`` pixels square; neighbouring stereo pairs should share about ``overlap`` pixels and
+    must share at least ``min_overlap``. ``front_x`` is where the ground the cameras can see ends ahead of the
+    robot, e.g. at a cover; the crops reach it and keep the rows behind it, or stay centred on the sensor without
+    it. Stream widths are multiples of ``stream_step``.
+
+    ``work_width`` and ``tile_size`` belong to the robot and its detector, so they have no default. Goals no tiling
+    can be computed for raise a ``ValueError``: a value that is not finite, no work width, a tile smaller than
+    ``MIN_TILE_SIZE``, an overlap below zero or of a whole tile, or a stream step below one pixel.
+
+    Defaults:
+        work_center: 0.0
+        front_x: None
+        overlap: 200
+        min_overlap: 100
+        stream_step: 8
+    """
+    work_width: float
+    tile_size: int
+    work_center: float = 0.0
+    front_x: float | None = None
+    overlap: int = 200
+    min_overlap: int = 100
+    stream_step: int = 8
+
+    def __post_init__(self) -> None:
+        problems = [f'{goal.name} has to be a finite number' for goal in fields(self)
+                    if (value := getattr(self, goal.name)) is not None and not math.isfinite(value)]
+        if not problems:
+            if self.work_width <= 0:
+                problems.append('work_width has to be more than 0 m')
+            if self.tile_size < MIN_TILE_SIZE:
+                problems.append(f'tile_size has to be at least {MIN_TILE_SIZE} px')
+            else:
+                problems.extend(f'{name} has to be at least 0 px and less than tile_size'
+                                for name in ('overlap', 'min_overlap') if not 0 <= getattr(self, name) < self.tile_size)
+            if self.stream_step < 1:
+                problems.append('stream_step has to be at least 1 px')
+        if problems:
+            raise ValueError('; '.join(problems))
+
+
 @dataclass(kw_only=True)
 class CameraConfiguration:
     """Container of named camera slots for a Feldfreund robot.
 
     ``main`` may be a single ``CameraSlotConfig`` or a list of them. The list form configures
-    multiple main cameras; ``CameraProvider.main`` then refers to the first, while
-    ``CameraProvider.mains`` exposes all of them.
+    multiple main cameras; ``CameraProvider.mains`` exposes all of them from the robot's left to
+    its right, and ``CameraProvider.main`` refers to the leftmost. Only main cameras with a sideways
+    neighbour, that is two or more of them, can be cut into tiles (``tile_overlap``).
+
+    ``engineering`` lists cameras that are not meant for detection, such as ones watching the robot's own hardware.
+
+    ``tiling`` holds what the main cameras' tiles should achieve when they are computed anew from the calibrations,
+    ``None`` where the robot sets no goals yet.
 
     Defaults:
         left: None
         right: None
+        engineering: []
+        tiling: None
     """
     main: CameraSlotConfig | list[CameraSlotConfig] | None
     front: CameraSlotConfig | None
     back: CameraSlotConfig | None
     left: CameraSlotConfig | None = None
     right: CameraSlotConfig | None = None
+    engineering: list[CameraSlotConfig] = field(default_factory=list)
+    tiling: TilingGoals | None = None
+
+    def __post_init__(self) -> None:
+        mains = self.main if isinstance(self.main, list) else [self.main] if self.main is not None else []
+        tiled = [slot.camera_id for slot in mains if slot.tile_overlap is not None]
+        if tiled and len(mains) < 2:
+            raise ValueError(f'main camera {tiled[0]} has no sideways neighbour to share tiles with')
+        others = [self.front, self.back, self.left, self.right, *self.engineering]
+        if untileable := [slot.camera_id for slot in others if slot is not None and slot.tile_overlap is not None]:
+            raise ValueError(f'only main cameras can be cut into tiles, not {", ".join(untileable)}')
+        if misplaced := [slot.camera_id for slot in others if slot is not None and slot.dead_zone is not None]:
+            raise ValueError(f'only main cameras take a dead_zone, not {", ".join(misplaced)}')

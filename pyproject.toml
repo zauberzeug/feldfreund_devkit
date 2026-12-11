@@ -7,7 +7,7 @@ readme = "README.md"
 requires-python = ">=3.12, <3.14"
 dependencies = [
     "nicegui (>= 3.16.0, <4.0.0)",
-    "rosys @ git+https://github.com/zauberzeug/rosys.git@84462fd31e7aaacc246d2914b035aec0dabb796c",
+    "rosys @ git+https://github.com/zauberzeug/rosys.git@9be435184665aa0e4ff37fb910ee455633b5de66",
     "httpx >=0.25.0",
     "aiohttp (>= 3.14.4, <4.0.0)",
     "coloredlogs",

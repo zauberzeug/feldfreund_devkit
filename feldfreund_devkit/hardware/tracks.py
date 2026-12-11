@@ -1,7 +1,15 @@
 import rosys
 from nicegui import ui
 from rosys.geometry import PoseStep, Velocity
-from rosys.hardware import CanHardware, EStopHardware, ModuleHardware, RobotBrain, Wheels, WheelsSimulation
+from rosys.hardware import (
+    CanHardware,
+    EStopHardware,
+    ModuleHardware,
+    RobotBrain,
+    Wheels,
+    WheelsSimulation,
+    cap_wheel_speed,
+)
 from rosys.helpers import remove_indentation
 
 from ..config import ODriveTracksConfiguration, TracksConfiguration
@@ -18,13 +26,26 @@ class TracksHardware(Wheels, ModuleHardware):
                  *, lizard_code: str,
                  core_message_fields: list[str]) -> None:
         self.config = config
+        if config.max_wheel_speed is not None:
+            lizard_code += f'\n{config.name}.max_wheel_speed = {config.max_wheel_speed}'
         super().__init__(robot_brain=robot_brain, lizard_code=lizard_code, core_message_fields=core_message_fields)
 
     @property
     def name(self) -> str:
         return self.config.name
 
+    @property
+    def max_wheel_speed(self) -> float | None:
+        """The speed limit of the faster track [m/s] (``None`` = no limit), see ``rosys.hardware.cap_wheel_speed``."""
+        return self.config.max_wheel_speed
+
+    @property
+    def locked(self) -> bool:
+        """Whether the core keeps the tracks from driving, as far as its telemetry tells."""
+        return False
+
     async def drive(self, linear: float, angular: float) -> None:
+        linear, angular = cap_wheel_speed(linear, angular, width=self.config.width, max_wheel_speed=self.max_wheel_speed)
         await super().drive(linear, angular)
         if linear == 0.0:
             linear = -0.0
@@ -162,8 +183,11 @@ class ODriveTracksHardware(TracksHardware):
 class TracksSimulation(WheelsSimulation):  # pylint: disable=too-many-ancestors
     """Simulated tracks with acceleration and deceleration handling."""
 
-    def __init__(self, width: float = 0.5, *, linear_acceleration: float = 2.0, linear_deceleration: float = 0.5) -> None:
-        super().__init__(width)
+    def __init__(self, width: float = 0.5, *,
+                 max_wheel_speed: float | None = None,
+                 linear_acceleration: float = 2.0,
+                 linear_deceleration: float = 0.5) -> None:
+        super().__init__(width, max_wheel_speed=max_wheel_speed)
 
         self.linear_acceleration: float = linear_acceleration
         """The maximum linear acceleration rate."""
@@ -182,8 +206,8 @@ class TracksSimulation(WheelsSimulation):  # pylint: disable=too-many-ancestors
         return 2 * self.linear_deceleration / self.width
 
     async def drive(self, linear: float, angular: float) -> None:
-        self.linear_target_speed = linear
-        self.angular_target_speed = angular
+        linear, angular = cap_wheel_speed(linear, angular, width=self.width, max_wheel_speed=self.max_wheel_speed)
+        await Wheels.drive(self, linear, angular)  # sets the targets and emits the command; the ramp lives in step
 
     async def step(self, dt: float) -> None:
         if self.is_blocking:
