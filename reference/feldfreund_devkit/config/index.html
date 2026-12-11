@@ -830,6 +830,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#feldfreund_devkit.config.TilingGoals" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        TilingGoals
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#feldfreund_devkit.config.TracksConfiguration" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1386,6 +1397,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#feldfreund_devkit.config.TilingGoals" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        TilingGoals
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#feldfreund_devkit.config.TracksConfiguration" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1736,7 +1758,9 @@ release_buffer_ms: 3000</p>
     <span class="n">front</span><span class="p">:</span> <span class="n">CameraSlotConfig</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">back</span><span class="p">:</span> <span class="n">CameraSlotConfig</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">left</span><span class="p">:</span> <span class="n">CameraSlotConfig</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-    <span class="n">right</span><span class="p">:</span> <span class="n">CameraSlotConfig</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="n">right</span><span class="p">:</span> <span class="n">CameraSlotConfig</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">engineering</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">CameraSlotConfig</span><span class="p">]</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(),</span>
+    <span class="n">tiling</span><span class="p">:</span> <span class="n">TilingGoals</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
 <span class="p">)</span>
 </code></pre></div>
 
@@ -1746,14 +1770,20 @@ release_buffer_ms: 3000</p>
 
         <p>Container of named camera slots for a Feldfreund robot.</p>
 <p><code>main</code> may be a single <code>CameraSlotConfig</code> or a list of them. The list form configures
-multiple main cameras; <code>CameraProvider.main</code> then refers to the first, while
-<code>CameraProvider.mains</code> exposes all of them.</p>
+multiple main cameras; <code>CameraProvider.mains</code> exposes all of them from the robot's left to
+its right, and <code>CameraProvider.main</code> refers to the leftmost. Only main cameras with a sideways
+neighbour, that is two or more of them, can be cut into tiles (<code>tile_overlap</code>).</p>
+<p><code>engineering</code> lists cameras that are not meant for detection, such as ones watching the robot's own hardware.</p>
+<p><code>tiling</code> holds what the main cameras' tiles should achieve when they are computed anew from the calibrations,
+<code>None</code> where the robot sets no goals yet.</p>
 
 
 <details class="defaults" open>
   <summary>Defaults</summary>
   <p>left: None
-right: None</p>
+right: None
+engineering: []
+tiling: None</p>
 </details>
 
 
@@ -1804,6 +1834,8 @@ right: None</p>
     <span class="n">rotation</span><span class="p">:</span> <span class="n">ImageRotation</span> <span class="o">=</span> <span class="n">ImageRotation</span><span class="o">.</span><span class="n">NONE</span><span class="p">,</span>
     <span class="n">stream_size</span><span class="p">:</span> <span class="n">ImageSize</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">crop</span><span class="p">:</span> <span class="n">Rectangle</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">tile_overlap</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">dead_zone</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">calibration</span><span class="p">:</span> <span class="n">Calibration</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">image_size</span><span class="p">:</span> <span class="n">ImageSize</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">auto_connect</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span>
@@ -1823,7 +1855,16 @@ was fit at (same field of view), so it requires one. <code>crop</code> is the re
 stream, in stream pixel coordinates, applied to the captured images via <code>TransformableCamera</code>.
 <code>calibration</code> stays as fitted; <code>camera_calibration</code> derives the one matching the delivered
 images by scaling to the stream size and shifting the principal point by the crop.
-<code>rotation</code> is currently not passed to the cameras.</p>
+<code>rotation</code> is a display orientation, clockwise; <code>CameraProvider</code> does not pass it to the camera.</p>
+<p><code>tile_overlap</code> cuts every delivered image of a main camera into two tiles side by side, which
+plant detection treats as images of their own: the tile towards each sideways neighbour pairs
+with that neighbour's. The two tiles are equally wide and share at least this many pixel columns, one more when
+the width minus the overlap is odd; the full width makes both the whole image. <code>None</code> keeps the whole image,
+used towards both neighbours.
+<code>dead_zone</code> is the band along the left, right and top edge of the delivered images, in pixels, in which
+plant detection ignores what a main camera detects: the ground projection is poor there and plants are cut
+off. It does not apply where a tile is cut, inside the image. <code>None</code> leaves it to plant detection, and
+only main cameras take one, as nothing else reads it.</p>
 <p><code>auto_connect</code> set to <code>False</code> keeps the camera disconnected until the connection is
 requested explicitly, for example with the switch in the camera developer UI.</p>
 
@@ -1834,6 +1875,8 @@ requested explicitly, for example with the switch in the camera developer UI.</p
 rotation: ImageRotation.NONE
 stream_size: None (the calibration size or <code>image_size</code>)
 crop: None
+tile_overlap: None
+dead_zone: None
 calibration: None
 image_size: None
 auto_connect: True</p>
@@ -2398,6 +2441,8 @@ safety_managed: True</p>
     <span class="n">rotation</span><span class="p">:</span> <span class="n">ImageRotation</span> <span class="o">=</span> <span class="n">ImageRotation</span><span class="o">.</span><span class="n">NONE</span><span class="p">,</span>
     <span class="n">stream_size</span><span class="p">:</span> <span class="n">ImageSize</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">crop</span><span class="p">:</span> <span class="n">Rectangle</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">tile_overlap</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">dead_zone</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">calibration</span><span class="p">:</span> <span class="n">Calibration</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">image_size</span><span class="p">:</span> <span class="n">ImageSize</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">auto_connect</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
@@ -2492,6 +2537,7 @@ username: 'root'</p>
     <span class="n">is_left_reversed</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
     <span class="n">is_right_reversed</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
     <span class="n">width</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.502</span><span class="p">,</span>
+    <span class="n">max_wheel_speed</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">left_back_can_address</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">0</span><span class="p">,</span>
     <span class="n">right_back_can_address</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">256</span><span class="p">,</span>
     <span class="n">left_front_can_address</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">512</span><span class="p">,</span>
@@ -2579,9 +2625,16 @@ has_temperature_sensor: False</p>
     <span class="n">nand</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
     <span class="n">swap_pins</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
     <span class="n">heartbeat_interval</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.5</span><span class="p">,</span>
-    <span class="n">supported_lizard_versions</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">supported_lizard_versions</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">serial_baud_rate</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span>
-        <span class="mi">115200</span><span class="p">,</span> <span class="mi">230400</span><span class="p">,</span> <span class="mi">460800</span><span class="p">,</span> <span class="mi">921600</span>
+        <span class="mi">115200</span><span class="p">,</span>
+        <span class="mi">230400</span><span class="p">,</span>
+        <span class="mi">460800</span><span class="p">,</span>
+        <span class="mi">921600</span><span class="p">,</span>
+        <span class="mi">1000000</span><span class="p">,</span>
+        <span class="mi">1500000</span><span class="p">,</span>
+        <span class="mi">2000000</span><span class="p">,</span>
+        <span class="mi">3000000</span><span class="p">,</span>
     <span class="p">]</span> <span class="o">=</span> <span class="mi">115200</span>
 <span class="p">)</span>
 </code></pre></div>
@@ -2605,8 +2658,9 @@ swap_pins: False
 heartbeat_interval: 0.5
 supported_lizard_versions: None
 serial_baud_rate: 115200</p>
-</details>        <p><code>supported_lizard_versions</code> is a PEP 440 version specifier like <code>'&lt;0.14.0'</code> restricting which
-Lizard versions can be downloaded and flashed. <code>None</code> allows all versions.</p>
+</details>        <p><code>supported_lizard_versions</code> maps a firmware project as <code>core.version()</code> names it (e.g. <code>'lizard'</code>) to a PEP 440
+version specifier like <code>'&lt;0.14.0'</code> restricting what can be downloaded and flashed; a project not listed is refused.
+<code>None</code> allows every project and version.</p>
 
 
 
@@ -2641,7 +2695,14 @@ Lizard versions can be downloaded and flashed. <code>None</code> allows all vers
 
 <a href="#feldfreund_devkit.config.RobotBrainConfiguration.serial_baud_rate" class="headerlink" title="Permanent link">&para;</a></h3>
 <div class="doc-signature highlight"><pre><span></span><code><span class="n">serial_baud_rate</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span>
-    <span class="mi">115200</span><span class="p">,</span> <span class="mi">230400</span><span class="p">,</span> <span class="mi">460800</span><span class="p">,</span> <span class="mi">921600</span>
+    <span class="mi">115200</span><span class="p">,</span>
+    <span class="mi">230400</span><span class="p">,</span>
+    <span class="mi">460800</span><span class="p">,</span>
+    <span class="mi">921600</span><span class="p">,</span>
+    <span class="mi">1000000</span><span class="p">,</span>
+    <span class="mi">1500000</span><span class="p">,</span>
+    <span class="mi">2000000</span><span class="p">,</span>
+    <span class="mi">3000000</span><span class="p">,</span>
 <span class="p">]</span> <span class="o">=</span> <span class="mi">115200</span>
 </code></pre></div>
 
@@ -2773,6 +2834,8 @@ right: 0.33274</p>
     <span class="n">rotation</span><span class="p">:</span> <span class="n">ImageRotation</span> <span class="o">=</span> <span class="n">ImageRotation</span><span class="o">.</span><span class="n">NONE</span><span class="p">,</span>
     <span class="n">stream_size</span><span class="p">:</span> <span class="n">ImageSize</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">crop</span><span class="p">:</span> <span class="n">Rectangle</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">tile_overlap</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">dead_zone</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">calibration</span><span class="p">:</span> <span class="n">Calibration</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">image_size</span><span class="p">:</span> <span class="n">ImageSize</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">auto_connect</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
@@ -2853,6 +2916,83 @@ substream: 0</p>
 
 
 
+<h2 id="feldfreund_devkit.config.TilingGoals" class="doc doc-heading">
+            <span class="doc doc-object-name doc-class-name">TilingGoals</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+<a href="#feldfreund_devkit.config.TilingGoals" class="headerlink" title="Permanent link">&para;</a></h2>
+<div class="doc-signature highlight"><pre><span></span><code><span class="nf">TilingGoals</span><span class="p">(</span>
+    <span class="o">*</span><span class="p">,</span>
+    <span class="n">work_width</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span>
+    <span class="n">tile_size</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
+    <span class="n">work_center</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.0</span><span class="p">,</span>
+    <span class="n">front_x</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">overlap</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">200</span><span class="p">,</span>
+    <span class="n">min_overlap</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">100</span><span class="p">,</span>
+    <span class="n">stream_step</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">8</span>
+<span class="p">)</span>
+</code></pre></div>
+
+    <div class="doc doc-contents first">
+
+
+
+        <p>What the main cameras' detection tiles should achieve, for computing their stream sizes, crops and overlaps.</p>
+<p>The work area is <code>work_width</code> across the robot, centred on <code>work_center</code> (its <code>y</code>, left positive).
+Every tile is <code>tile_size</code> pixels square; neighbouring stereo pairs should share about <code>overlap</code> pixels and
+must share at least <code>min_overlap</code>. <code>front_x</code> is where the ground the cameras can see ends ahead of the
+robot, e.g. at a cover; the crops reach it and keep the rows behind it, or stay centred on the sensor without
+it. Stream widths are multiples of <code>stream_step</code>.</p>
+<p><code>work_width</code> and <code>tile_size</code> belong to the robot and its detector, so they have no default. Goals no tiling
+can be computed for raise a <code>ValueError</code>: a value that is not finite, no work width, a tile smaller than
+<code>MIN_TILE_SIZE</code>, an overlap below zero or of a whole tile, or a stream step below one pixel.</p>
+
+
+<details class="defaults" open>
+  <summary>Defaults</summary>
+  <p>work_center: 0.0
+front_x: None
+overlap: 200
+min_overlap: 100
+stream_step: 8</p>
+</details>
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
 <h2 id="feldfreund_devkit.config.TracksConfiguration" class="doc doc-heading">
             <span class="doc doc-object-name doc-class-name">TracksConfiguration</span>
 
@@ -2867,7 +3007,8 @@ substream: 0</p>
     <span class="n">name</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"wheels"</span><span class="p">,</span>
     <span class="n">is_left_reversed</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
     <span class="n">is_right_reversed</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
-    <span class="n">width</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.502</span>
+    <span class="n">width</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.502</span><span class="p">,</span>
+    <span class="n">max_wheel_speed</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
 <span class="p">)</span>
 </code></pre></div>
 
@@ -2876,6 +3017,9 @@ substream: 0</p>
 
 
         <p>Base configuration for Feldfreund tracks.</p>
+<p><code>max_wheel_speed</code> [m/s] caps the faster track: beyond it linear and angular speed are scaled
+down together, so the robot keeps its curve and only gets slower. When set, the tracks also
+send it to Lizard, whose wheels module then needs the <code>max_wheel_speed</code> property.</p>
 
 
 <details class="defaults" open>
@@ -2883,7 +3027,8 @@ substream: 0</p>
   <p>name: 'wheels'
 is_left_reversed: False
 is_right_reversed: False
-width: 0.502</p>
+width: 0.502
+max_wheel_speed: None (no limit)</p>
 </details>
 
 
@@ -2934,6 +3079,8 @@ width: 0.502</p>
     <span class="n">rotation</span><span class="p">:</span> <span class="n">ImageRotation</span> <span class="o">=</span> <span class="n">ImageRotation</span><span class="o">.</span><span class="n">NONE</span><span class="p">,</span>
     <span class="n">stream_size</span><span class="p">:</span> <span class="n">ImageSize</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">crop</span><span class="p">:</span> <span class="n">Rectangle</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">tile_overlap</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">dead_zone</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">calibration</span><span class="p">:</span> <span class="n">Calibration</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">image_size</span><span class="p">:</span> <span class="n">ImageSize</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">auto_connect</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
